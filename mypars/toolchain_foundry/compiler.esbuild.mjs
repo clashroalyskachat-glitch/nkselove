@@ -33,18 +33,24 @@ const RING0 = ['ring2_compute_units/unit_theme_pipeline/theme.js'];
 
 const RING2_3 = [
     'ring2_compute_units/unit_schedule_engine/app.js',
-    'ring3_viewport_ui/composites/settings.js',
     'ring2_compute_units/unit_motion_physics/motion.js',
     // Inline HTML handlers (onclick="clearOfflineCache()") need real globals;
     // this bridge keeps the contract explicit instead of relying on minifier luck.
     'ring2_compute_units/unit_schedule_engine/exports.bridge.js',
 ];
 
+/* Панель настроек грузится отдельным чанком по клику на шестерёнку: её код
+ * (~45 КБ) не нужен, пока пользователь не открыл настройки. */
+const RING_SETTINGS = ['ring3_viewport_ui/composites/settings.js'];
+
 const CSS_LAYERS = [
     'css_architecture/00_fonts.css',
     'css_architecture/00_structural.css',
     'css_architecture/01_semantic_theme.css',
     'css_architecture/02_motion.css',
+    // Стили страницы, которые раньше лежали инлайн в <head>. Порядок важен:
+    // они и раньше шли последними, после app.css.
+    'css_architecture/03_page.css',
 ];
 
 /* --------------------------------------------------------------- helpers --- */
@@ -90,7 +96,27 @@ async function main() {
     const kernelName = `kernel.${kernelHash}.js`;
     report.push(await emit(kernelName, kernel.code));
 
-    /* --- CSS: one flattened cascade, order = layer order --- */
+    /* --- Ring 3: settings drawer (lazy chunk) --- */
+    const settingsSrc = RING_SETTINGS.map(read).join('\n;\n');
+    const settings = await transform(settingsSrc, { loader: 'js', minify: true, target: 'es2019' });
+    const settingsHash = hash(settings.code);
+    const settingsName = `settings.${settingsHash}.js`;
+    report.push(await emit(settingsName, settings.code));
+
+    /* --- vendor: snapdom (картинка дня) ---
+ * Рендерит DOM силами самого браузера через SVG foreignObject, поэтому шрифты,
+ * тени, градиенты и псевдоэлементы совпадают с экраном. Грузится только при
+ * первом нажатии «Поделиться картинкой»; имя с хешем — immutable для SW. */
+const vendor = await transform(read('vendor/snapdom.js'), {
+    loader: 'js',
+    minify: true,
+    target: 'es2019',
+});
+const snapdomHash = hash(vendor.code);
+const snapdomName = `snapdom.${snapdomHash}.js`;
+report.push(await emit(snapdomName, vendor.code));
+
+/* --- CSS: one flattened cascade, order = layer order --- */
     const cssSrc = CSS_LAYERS.map(read).join('\n');
     const css = await transform(cssSrc, { loader: 'css', minify: true, target: 'es2019' });
     const cssHash = hash(css.code);
@@ -116,7 +142,7 @@ async function main() {
         .replace(/[ \t]*<script src="settings\.js"><\/script>[ \t]*\r?\n/, '')
         .replace(
             /[ \t]*<script src="motion\.js"><\/script>/,
-            `<script src="${kernelName}"></script>`
+            `<script src="${kernelName}" data-settings="${settingsName}" data-snapdom="${snapdomName}"></script>`
         );
 
     if (/href="(?:app|theme|motion)\.css"/.test(html) || /src="(?:app|theme|settings|motion)\.js"/.test(html)) {
@@ -155,6 +181,46 @@ async function main() {
     }
     await fsp.rm(path.join(DIST, 'messenger', 'supabase'), { recursive: true, force: true });
     await fsp.rm(path.join(DIST, 'messenger', 'edge'), { recursive: true, force: true });
+    // Дубли без ссылок (index.html подключает app.v35.js / styles.v35.css) и
+    // backend Apps Script, которому нечего делать на статическом хостинге.
+    for (const rel of ['messenger/app.js', 'messenger/styles.css']) {
+        await fsp.rm(path.join(DIST, rel), { force: true });
+    }
+    await fsp.rm(path.join(DIST, 'library', 'backend'), { recursive: true, force: true });
+
+    /* schedule.json в dist едет без отступов и в компактной схеме:
+     * уроки — массивами [номер, время, предмет, преподаватель, кабинет,
+     * подгруппы?, замена?], дни вынесены в общий список. Обычные имена полей
+     * дают 307 КБ / 20.7 КБ gz, схема — ~230 КБ / 14 КБ gz. Расшифровка —
+     * decodeSchedule() в app.js; в репозитории файл остаётся читаемым. */
+    const dataPath = path.join(DIST, 'schedule.json');
+    if (fs.existsSync(dataPath)) {
+        const schedule = JSON.parse(fs.readFileSync(dataPath, 'utf8'));
+        const days = ['Понедельник', 'Вторник', 'Среда', 'Четверг', 'Пятница', 'Суббота'];
+        const groups = {};
+        Object.keys(schedule).forEach((group) => {
+            const week = schedule[group] || {};
+            groups[group] = days.map((day) =>
+                (week[day] || []).map((lesson) => {
+                    const row = [
+                        lesson.number,
+                        lesson.time,
+                        lesson.subject,
+                        lesson.teacher,
+                        lesson.room,
+                    ];
+                    if (lesson.subgroups && lesson.subgroups.length > 1) {
+                        row.push(lesson.subgroups.map((s) => [s.teacher, s.room]));
+                    } else {
+                        row.push(null);
+                    }
+                    if (lesson.substituted) row.push(1);
+                    return row;
+                })
+            );
+        });
+        fs.writeFileSync(dataPath, JSON.stringify({ v: 2, d: days, g: groups }), 'utf8');
+    }
 
     /* --- service worker: manifest is baked in at build time --- */
     const precache = [
@@ -163,12 +229,14 @@ async function main() {
         styleName,
         bootName,
         kernelName,
+        settingsName,
         'manifest.json',
         'icon.svg',
     ];
     const version = hash(
         precache.join('|') +
         kernelHash +
+        settingsHash +
         cssHash +
         ['app.js', 'config.js', 'styles.css', 'index.html', 'jsqr.min.js']
             .map((file) => hash(fs.readFileSync(path.join(ROOT, 'messenger', file))))
@@ -186,6 +254,7 @@ async function main() {
         bundles: {
             boot: bootName,
             kernel: kernelName,
+            settings: settingsName,
             style: styleName,
             serviceWorker: 'sw.js',
         },

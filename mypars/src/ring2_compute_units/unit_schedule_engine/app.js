@@ -1,6 +1,37 @@
 // Логика приложения для расписания НКСЭ (все группы)
 
 let allGroupsData = {};
+
+/* Расписание в dist/ едет в компактном виде: уроки — массивами без имён
+ * полей (v:2). Расшифровка здесь, форма объекта для остального кода та же.
+ * Старый формат (обычный объект) проходит как есть. */
+function decodeSchedule(data) {
+    if (!data || data.v !== 2 || !data.g) return data;
+    const days = data.d || [];
+    const out = {};
+    Object.keys(data.g).forEach((group) => {
+        const rows = data.g[group] || [];
+        const dayMap = {};
+        days.forEach((day, i) => {
+            dayMap[day] = (rows[i] || []).map((a) => {
+                const lesson = {
+                    number: a[0],
+                    time: a[1],
+                    subject: a[2],
+                    teacher: a[3],
+                    room: a[4],
+                };
+                if (a[5]) {
+                    lesson.subgroups = a[5].map((s) => ({ teacher: s[0], room: s[1] }));
+                }
+                if (a[6]) lesson.substituted = true;
+                return lesson;
+            });
+        });
+        out[group] = dayMap;
+    });
+    return out;
+}
 /* Firebase-версия не хранит расписание: данные всегда берутся с GitHub Pages.
  * Локальный schedule.json остаётся только офлайн-фолбэком. */
 const REMOTE_SCHEDULE = 'https://clashroalyskachat-glitch.github.io/mypars/schedule.json';
@@ -129,10 +160,10 @@ function togglePin() {
 // "Обновление на сервере: 02.10.2026 в 20:44" -> "Обновлено 02.10 · 20:44".
 // Accepts either ms or s; anything falsy means "we do not know yet".
 function formatUpdatedLabel(modTime) {
-    if (!modTime) return 'Обновляется каждые 10 минут';
+    if (!modTime) return 'Обновляется каждые 15 минут';
     const ms = modTime < 1e11 ? modTime * 1000 : modTime;
     const d = new Date(ms);
-    if (isNaN(d.getTime())) return 'Обновляется каждые 10 минут';
+    if (isNaN(d.getTime())) return 'Обновляется каждые 15 минут';
     const date = d.toLocaleDateString('ru-RU', { day: '2-digit', month: '2-digit' });
     const time = d.toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' });
     return `Обновлено ${date} · ${time}`;
@@ -169,7 +200,7 @@ let _labelModTime = null;
 let _labelCheckedAt = null;
 
 // В шапке показываем «Проверено ЧЧ:ММ» — это время последней проверки сайта
-// колледжа, оно двигается каждые 10 минут. Когда именно менялись сами данные —
+// колледжа, оно двигается каждые 15 минут. Когда именно менялись сами данные —
 // в подсказке (и это же время уходит в offline-кэш).
 function setUpdatedLabel(modTime, checkedAt) {
     _labelModTime = modTime || null;
@@ -431,7 +462,7 @@ function renderFromStaleCache(reason) {
     try {
         const cached = localStorage.getItem('nkse-schedule-cache');
         if (!cached) return false;
-        allGroupsData = JSON.parse(cached);
+        allGroupsData = decodeSchedule(JSON.parse(cached));
         if (!allGroupsData || Object.keys(allGroupsData).length === 0) return false;
 
         const mtime = localStorage.getItem('nkse-file-mtime');
@@ -953,7 +984,7 @@ function saveHotSlice() {
              const freshByTime = cachedTime && (Date.now() - parseInt(cachedTime) < CACHE_DURATION);
              const verMatches = !serverModTime || (cachedVer !== null && parseFloat(cachedVer) === serverModTime);
              if (cached && freshByTime && verMatches) {
-                allGroupsData = JSON.parse(cached);
+                allGroupsData = decodeSchedule(JSON.parse(cached));
                 populateGroupSelect();
                 renderQuickGroups();
                 renderPinButton();
@@ -1010,7 +1041,7 @@ renderTabs();
           // Keep the response text as the cache value: parsing it once and
           // storing the source avoids a second 600 KB JSON.stringify pass.
           const rawText = await res.text();
-          allGroupsData = JSON.parse(rawText);
+          allGroupsData = decodeSchedule(JSON.parse(rawText));
           
           // Время изменения данных берём из schedule-meta.json; Last-Modified
           // остаётся фолбэком (и меняется при каждом деплое Pages, поэтому
@@ -1627,7 +1658,7 @@ function fmtLeft(mins) {
     return `${h} ч ${m} мин`;
 }
 
-// Парсер проверяет источник каждые 10 минут днём. Если checked_at не
+// Парсер проверяет источник каждые 15 минут круглосуточно. Если checked_at не
 // обновлялся два часа — что-то действительно сломалось (Actions/CDN), а не
 // просто «расписание не менялось».
 const STALE_AFTER_MS = 2 * 60 * 60 * 1000;
@@ -1881,69 +1912,31 @@ window.copyDay = function(dayName, event) {
     }
 };
 
-// html2canvas is ~200 KB and is only needed when the user actually shares a
-// day, so it is no longer a blocking <script> in index.html. It is cached in
-// localStorage after the first fetch, which also keeps the share button working
-// offline.
-const H2C_URL = 'https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js';
-const H2C_KEY = 'nkse-h2c-source';
-const OFFLINE_DATA_CACHE = 'nkse-v8-data';
-
-function loadHtml2Canvas() {
-    if (window.html2canvas) return Promise.resolve(window.html2canvas);
-
-    let cached = null;
-    try { cached = localStorage.getItem(H2C_KEY); } catch (e) {}
-
-    if (cached) {
-        return new Promise(function(resolve, reject) {
-            try {
-                const el = document.createElement('script');
-                el.src = H2C_URL;
-                el.onload = function() { resolve(window.html2canvas); };
-                el.onerror = function() { injectSource(cached).then(resolve, reject); };
-                document.head.appendChild(el);
-            } catch (e) {
-                injectSource(cached).then(resolve, reject);
-            }
-        });
-    }
-
+// Картинка дня рисуется snapdom: он отдаёт DOM браузеру через SVG
+// foreignObject, поэтому шрифты, тени, градиенты и псевдоэлементы выглядят
+// как на экране. html2canvas раньше перерисовывал всё сам: текст съезжал,
+// иконки теряли форму, а на color()/color-mix() он вообще падал.
+// Библиотека грузится только при первом нажатии кнопки (≈120 КБ gz) и дальше
+// берётся из HTTP/SW-кэша по имени с контент-хешем.
+function loadSnapdom() {
+    if (window.snapdom) return Promise.resolve(window.snapdom);
+    const tag = document.querySelector('script[data-snapdom]');
+    const src = tag && tag.dataset.snapdom;
+    if (!src) return Promise.reject(new Error('библиотека картинок не найдена'));
     return new Promise(function(resolve, reject) {
         const el = document.createElement('script');
-        el.src = H2C_URL;
+        el.src = src;
         el.onload = function() {
-            try { localStorage.setItem(H2C_KEY, window.html2canvas.toString()); } catch (e) {}
-            resolve(window.html2canvas);
+            if (window.snapdom) resolve(window.snapdom);
+            else reject(new Error('snapdom не загрузился'));
         };
-        el.onerror = function() { reject(new Error('нет сети и нет сохранённой копии')); };
+        el.onerror = function() { reject(new Error('нет сети, а копии библиотеки ещё нет')); };
         document.head.appendChild(el);
     });
 }
 
-// Evaluate the saved source when the CDN is unreachable.
-function injectSource(source) {
-    return new Promise(function(resolve, reject) {
-        try {
-            const blob = new Blob([source], { type: 'application/javascript' });
-            const url = URL.createObjectURL(blob);
-            const el = document.createElement('script');
-            el.src = url;
-            el.onload = function() {
-                URL.revokeObjectURL(url);
-                if (window.html2canvas) resolve(window.html2canvas);
-                else reject(new Error('html2canvas не загрузился'));
-            };
-            el.onerror = function() {
-                URL.revokeObjectURL(url);
-                reject(new Error('не удалось запустить сохранённую копию'));
-            };
-            document.head.appendChild(el);
-        } catch (e) {
-            reject(e);
-        }
-    });
-}
+// Офлайн-копия расписания живёт в отдельном кэше.
+const OFFLINE_DATA_CACHE = 'nkse-v8-data';
 
 // Ripple that starts under the pointer. Only transform/opacity are animated,
 // the node is removed as soon as the animation ends, and repeated clicks
@@ -2008,6 +2001,9 @@ window.shareDayImage = async function(dayName, event) {
         n.style.animation = 'none';
         n.style.transition = 'none';
         n.style.transform = 'none';
+        // SVG-иконки нельзя растягивать: height:auto у <svg> обнуляет
+        // viewport и значок обрезается до одного угла.
+        if (n.namespaceURI === 'http://www.w3.org/2000/svg') return;
         n.style.maxHeight = 'none';
         n.style.height = 'auto';
         n.style.overflow = 'visible';
@@ -2035,9 +2031,9 @@ window.shareDayImage = async function(dayName, event) {
     wrap.appendChild(clone);
     document.body.appendChild(wrap);
 
-    let h2c;
+    let snapdomFn;
     try {
-        h2c = await loadHtml2Canvas();
+        snapdomFn = await loadSnapdom();
     } catch (err) {
         if (wrap.parentNode) document.body.removeChild(wrap);
         setBusy(btn, false);
@@ -2045,17 +2041,12 @@ window.shareDayImage = async function(dayName, event) {
         return;
     }
 
-    h2c(wrap, {
-        backgroundColor: bg,
-        useCORS: true,
-        logging: false,
-        scale: 2
-    }).then(function(canvas) {
-        if (wrap.parentNode) document.body.removeChild(wrap);
-        return new Promise(function(resolve) {
-            canvas.toBlob(resolve, 'image/png');
-        });
-    }).then(function(blob) {
+    // scale 2 + dpr 1: файл в два раза крупнее экранного, но без умножения
+    // на плотность экрана телефона (иначе 4x и десятки мегабайт).
+    Promise.resolve()
+    .then(function() { return snapdomFn(wrap, { scale: 2, dpr: 1 }); })
+    .then(function(capture) { return capture.toBlob({ format: 'png' }); })
+    .then(function(blob) {
         if (!blob) return;
         const owner = viewMode === 'teacher' && currentTeacher ? currentTeacher : currentGroup;
         const fileName = dayName + '_' + owner.replace(/\s+/g, '_') + '.png';
@@ -2365,3 +2356,45 @@ function showUpdateToast() {
         setTimeout(() => el.remove(), 400);
     }, 3200);
 }
+
+/* Панель настроек — отдельный чанк (settings.<hash>.js), имя прописано в
+ * атрибуте data-settings у тега kernel. Код панели не нужен до первого клика
+ * по шестерёнке; после установки service worker чанк уже лежит в кэше, так
+ * что открытие остаётся мгновенным. */
+(function lazySettings() {
+    const btn = document.getElementById('settings-btn');
+    const tag = document.querySelector('script[data-settings]');
+    if (!btn || !tag) return;
+    const src = tag.dataset.settings;
+
+    let loading = null;
+    function load() {
+        if (loading) return loading;
+        loading = new Promise((resolve, reject) => {
+            const script = document.createElement('script');
+            script.src = src;
+            script.async = true;
+            script.onload = () => {
+                window.__nkseSettingsReady = true;
+                resolve();
+            };
+            script.onerror = () => {
+                loading = null;
+                reject(new Error('settings chunk failed to load'));
+            };
+            document.head.appendChild(script);
+        });
+        return loading;
+    }
+
+    // Первый клик только загружает чанк; когда он готов, клик повторяется и
+    // его уже обрабатывает сама панель. Дальше обработчик не вмешивается.
+    btn.addEventListener('click', (e) => {
+        if (window.__nkseSettingsReady) return;
+        e.preventDefault();
+        e.stopPropagation();
+        load()
+            .then(() => btn.click())
+            .catch(() => {});
+    }, true);
+})();
