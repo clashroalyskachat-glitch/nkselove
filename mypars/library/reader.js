@@ -20,11 +20,39 @@ const DRIVE_URL = (id) => {
      * шлёт Sec-Fetch-Site: cross-site, Google такие запросы режет. Поэтому
      * файл идёт через свой Cloudflare-воркер (toolchain_foundry/drive-proxy):
      * он ходит к Drive серверной стороной и возвращает CORS-заголовки. */
-    return 'https://nkse-drive-proxy.legendaveka777.workers.dev/?id=' + encodeURIComponent(id);
+    return 'https://nkse-drive-proxy.legendaveka777.workers.dev/?v=1&id=' + encodeURIComponent(id);
 };
 
 const CHUNK = 524288;               /* размер куска Range-запроса: 512 КБ — на один
                                      * запрос меньше на каждый разворот, чем 64/256 КБ */
+const HEAD_TIMEOUT = 8000;
+const RANGE_TIMEOUT = 14000;
+
+/* Постраничные картинки заранее сконвертированных книг: отдельный репозиторий
+ * mypars-books на GitHub Pages и зеркало на Firebase Hosting (nkselove-books),
+ * оба с CORS *. Манифесты запрашиваются параллельно с обоих — что ответит
+ * первым, с того и грузим. Если для книги страниц нет, работает старый путь
+ * через pdf.js + Drive. */
+const BOOKS_BASES = [
+    'https://nkselove-books.web.app/',
+    'https://clashroalyskachat-glitch.github.io/mypars-books/'
+];
+
+/* Крошечный AVIF 8×8 для проверки поддержки формата браузером. */
+const AVIF_PROBE = 'data:image/avif;base64,AAAAIGZ0eXBhdmlmAAAAAGF2aWZtaWYxbWlhZk1BMUIAAADrbWV0YQAAAAAAAAAhaGRscgAAAAAAAAAAcGljdAAAAAAAAAAAAAAAAAAAAAAOcGl0bQAAAAAAAQAAAB5pbG9jAAAAAEQAAAEAAQAAAAEAAAETAAAAHgAAAChpaW5mAAAAAAABAAAAGmluZmUCAAAAAAEAAGF2MDFDb2xvcgAAAABqaXBycAAAAEtpcGNvAAAAFGlzcGUAAAAAAAAACAAAAAgAAAAQcGl4aQAAAAADCAgIAAAADGF2MUOBAAwAAAAAE2NvbHJuY2x4AAEADQAGgAAAABdpcG1hAAAAAAAAAAEAAQQBAoMEAAAAJm1kYXQSAAoIGAi/aICGg0IyEBrHh4XhzDDDAoAAAJA1l/A=';
+let avifPromise = null;
+
+function supportsAvif() {
+    if (!avifPromise) {
+        avifPromise = new Promise((resolve) => {
+            const img = new Image();
+            img.onload = () => resolve(true);
+            img.onerror = () => resolve(false);
+            img.src = AVIF_PROBE;
+        });
+    }
+    return avifPromise;
+}
 const TARGET_LONG = 1600;           /* длинная сторона картинки страницы, px */
 const CUT_LONG = 1800;              /* то же для вырезаемых страниц */
 const JPEG_Q = 0.86;
@@ -139,7 +167,16 @@ async function loadPdfJs() {
 /* -------------------------------------------------- Range-загрузка с Drive */
 
 async function getContentLength(url) {
-    const res = await fetch(url, { method: 'HEAD' });
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), HEAD_TIMEOUT);
+    let res;
+    try {
+        res = await fetch(url, { method: 'HEAD', signal: ctrl.signal });
+    } catch (e) {
+        throw new Error(e && e.name === 'AbortError' ? 'таймаут соединения' : 'нет соединения');
+    } finally {
+        clearTimeout(timer);
+    }
     if (!res.ok) throw new Error('HTTP ' + res.status);
     const len = Number(res.headers.get('content-length') || 0);
     if (!len) throw new Error('drive: нет размера файла');
@@ -169,9 +206,20 @@ function fetchChunk(session, url, begin, end) {
     return job;
 }
 
-/* Заранее тянем в параллель кусок в начале и хвост файла (оглавление PDF
- * лежит в конце): pdf.js всё равно попросит их первыми, а так они едут
- * одновременно, а не друг за другом. Лишние ~1 МБ на большую книгу. */
+function pumpSeq(session, url, length) {
+    const total = Math.ceil(length / CHUNK);
+    const maxIdx = total - 2;          /* последний — хвост, он уже тянется отдельно */
+    while (session.seqPrefetch <= session.seqTarget && session.seqPrefetch <= maxIdx) {
+        const idx = session.seqPrefetch++;
+        const begin = idx * CHUNK;
+        const end = Math.min(begin + CHUNK, length);
+        fetchChunk(session, url, begin, end).catch(() => {});
+    }
+}
+
+/* Заранее тянем в параллель начало, первые два куска и хвост файла
+ * (оглавление PDF лежит в конце). Дальше читалка сама держит впереди ещё
+ * два куска — см. requestDataRange. Так листание не ждёт сеть. */
 function warmChunks(session, url, length) {
     const ranges = [];
     const tailStart = Math.floor(Math.max(0, length - 1) / CHUNK) * CHUNK;
@@ -184,6 +232,9 @@ function warmChunks(session, url, length) {
         if (e <= b) continue;
         fetchChunk(session, url, b, e).catch(() => {});
     }
+    session.seqPrefetch = 1;
+    session.seqTarget = Math.min(2, Math.max(0, Math.ceil(length / CHUNK) - 2));
+    pumpSeq(session, url, length);
 }
 
 function makeTransport(session, url, length) {
@@ -206,6 +257,21 @@ function makeTransport(session, url, length) {
         requestDataRange(begin, end) {
             if (this.aborted) return;
             end = Math.min(end, length);
+
+            /* Читатель пошёл по страницам подряд — держим впереди ещё два
+             * куска (≈8–12 страниц), они качаются параллельно. */
+            const seqMax = Math.ceil(length / CHUNK) - 2;
+            if (seqMax >= 1) {
+                const c = Math.floor(begin / CHUNK);
+                if (c >= session.seqTarget - 1 && c <= session.seqTarget + 1 && c <= seqMax) {
+                    const nextTarget = Math.min(seqMax, Math.max(session.seqTarget, c + 2));
+                    if (nextTarget > session.seqTarget) {
+                        session.seqTarget = nextTarget;
+                        pumpSeq(session, url, length);
+                    }
+                }
+            }
+
             const cached = session.chunkCache.get(begin + '-' + end);
             if (cached) {
                 Promise.resolve().then(() => {
@@ -246,8 +312,13 @@ async function fetchRange(session, url, begin, end) {
     let lastErr = null;
     for (let attempt = 0; attempt < RANGE_RETRIES; attempt++) {
         if (session.closed) throw closedError();
+        const ctrl = new AbortController();
+        const timer = setTimeout(() => ctrl.abort(), RANGE_TIMEOUT);
         try {
-            const res = await fetch(url, { headers: { Range: `bytes=${begin}-${end - 1}` } });
+            const res = await fetch(url, {
+                headers: { Range: `bytes=${begin}-${end - 1}` },
+                signal: ctrl.signal
+            });
             if (res.status !== 206 && res.status !== 200) throw new Error('HTTP ' + res.status);
             let buf = await res.arrayBuffer();
             if (buf.byteLength > want) buf = buf.slice(0, want);
@@ -255,8 +326,10 @@ async function fetchRange(session, url, begin, end) {
             return buf;
         } catch (e) {
             if (e && e.closed) throw e;
-            lastErr = e;
+            lastErr = e && e.name === 'AbortError' ? new Error('таймаут соединения') : e;
             if (attempt < RANGE_RETRIES - 1) await delay(RETRY_DELAY * (attempt + 1));
+        } finally {
+            clearTimeout(timer);
         }
     }
     throw lastErr || new Error('Range request failed');
@@ -298,8 +371,44 @@ async function renderPageBlob(session, pageNo) {
     return out.blob;
 }
 
+function staticPageUrl(session, pageNo) {
+    const st = session.staticObj;
+    const base = st.dir + String(pageNo).padStart(st.digits, '0') + '.' + st.ext;
+    return st.rev ? base + '?r=' + encodeURIComponent(st.rev) : base;
+}
+
+async function fetchJsonTimeout(url, ms) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), ms);
+    try {
+        const res = await fetch(url, { signal: ctrl.signal, cache: 'no-store' });
+        if (!res.ok) return null;
+        return await res.json();
+    } catch (e) {
+        return null;
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
+async function findStatic(session) {
+    const bases = window.NKSE_BOOKS_BASE ? [window.NKSE_BOOKS_BASE] : BOOKS_BASES;
+    const tries = bases.map(async (base) => {
+        const dir = base + 'pages/' + encodeURIComponent(session.driveId) + '/';
+        const m = await fetchJsonTimeout(dir + 'index.json', 4000);
+        if (m && Number(m.pages) > 0 && m.ext) return { dir, manifest: m };
+        throw new Error('нет манифеста');
+    });
+    try {
+        return await Promise.any(tries);
+    } catch (e) {
+        return null;
+    }
+}
+
 function getPageUrl(session, pageNo) {
     if (session.closed) return Promise.reject(closedError());
+    if (session.staticObj) return Promise.resolve(staticPageUrl(session, pageNo));
 
     const mem = session.images.get(pageNo);
     if (mem) {
@@ -408,6 +517,9 @@ function ensureUi() {
         loadingText: $('reader-loading-text'),
         loadingNote: $('reader-loading-note'),
         retry: $('reader-retry'),
+        fsBtn: $('reader-fullscreen'),
+        fsBarBtn: $('rd-fs-bar'),
+        copyBtn: $('rd-copy-text'),
         rd: $('rd'),
         stage: $('rd-stage'),
         book: $('rd-book'),
@@ -415,9 +527,14 @@ function ensureUi() {
         leafRight: $('rd-leaf-right'),
         imgLeft: $('rd-img-left'),
         imgRight: $('rd-img-right'),
+        flip: $('rd-flip'),
+        flipLeaf: $('rd-flip-leaf'),
+        flipFrontImg: $('rd-flip-front-img'),
+        flipBackImg: $('rd-flip-back-img'),
         prev: $('rd-prev'),
         next: $('rd-next'),
         count: $('rd-count'),
+        pageInput: $('rd-page'),
         spreadBtn: $('rd-spread'),
         cutBtn: $('rd-cut-btn'),
         cut: $('rd-cut'),
@@ -434,6 +551,35 @@ function ensureUi() {
     ui.prev.addEventListener('click', (e) => { e.stopPropagation(); turn(-1); });
     ui.next.addEventListener('click', (e) => { e.stopPropagation(); turn(1); });
     ui.spreadBtn.addEventListener('click', (e) => { e.stopPropagation(); toggleSpread(); });
+    if (ui.fsBtn) ui.fsBtn.addEventListener('click', (e) => { e.stopPropagation(); toggleFullscreen(); });
+    if (ui.fsBarBtn) ui.fsBarBtn.addEventListener('click', (e) => { e.stopPropagation(); toggleFullscreen(); });
+    if (ui.copyBtn) ui.copyBtn.addEventListener('click', (e) => { e.stopPropagation(); copyCurrentText(); });
+    document.addEventListener('fullscreenchange', onFsChange);
+    document.addEventListener('webkitfullscreenchange', onFsChange);
+
+    /* Поле «страница» внизу: набрал номер → Enter/ушёл с поля — переход. */
+    if (ui.pageInput) {
+        ui.pageInput.addEventListener('focus', () => {
+            try { ui.pageInput.select(); } catch (e) {}
+        });
+        ui.pageInput.addEventListener('input', () => {
+            const clean = ui.pageInput.value.replace(/[^\d]/g, '').slice(0, 4);
+            if (clean !== ui.pageInput.value) ui.pageInput.value = clean;
+        });
+        ui.pageInput.addEventListener('keydown', (e) => {
+            if (e.key === 'Enter') {
+                e.preventDefault();
+                jumpToPageInput();
+                try { ui.pageInput.blur(); } catch (err) {}
+            } else if (e.key === 'Escape') {
+                e.preventDefault();
+                e.stopPropagation();
+                if (current) updateCounter(current);
+                try { ui.pageInput.blur(); } catch (err) {}
+            }
+        });
+        ui.pageInput.addEventListener('blur', () => { jumpToPageInput(); });
+    }
 
     ui.leafLeft.addEventListener('click', (e) => { if (ui.leafLeft.classList.contains('is-error')) { e.stopPropagation(); retryView(); } });
     ui.leafRight.addEventListener('click', (e) => { if (ui.leafRight.classList.contains('is-error')) { e.stopPropagation(); retryView(); } });
@@ -466,16 +612,38 @@ function ensureUi() {
         if (current) runCut(current);
     });
 
-    /* Клик по левому/правому краю страницы листает. */
+    /* Клик по странице/краю листает. По обложке (одинокий лист) и по любой
+       одиночной странице клик вперёд, только узкая левая полоса — назад. */
     let suppressClickUntil = 0;
     ui.stage.addEventListener('click', (e) => {
         if (!current || current.closed) return;
         if (Date.now() < suppressClickUntil) return;
         if (e.target.closest && e.target.closest('button, a, input, .rd-cut')) return;
-        const rect = ui.stage.getBoundingClientRect();
-        const x = (e.clientX - rect.left) / rect.width;
-        if (x > 0.62) turn(1);
-        else if (x < 0.38) turn(-1);
+        const session = current;
+        const view = session.views[session.index];
+        if (!view) return;
+        const rect = ui.book.getBoundingClientRect();
+        const x = e.clientX;
+        const y = e.clientY;
+        const inside = x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom;
+        let dir = 0;
+        if (inside) {
+            const rel = (x - rect.left) / Math.max(1, rect.width);
+            const leaves = visibleLeafCount(view);
+            if (leaves === 1) dir = rel < 0.28 ? -1 : 1;
+            else dir = rel < 0.5 ? -1 : 1;
+        } else {
+            const sr = ui.stage.getBoundingClientRect();
+            const sx = (x - sr.left) / Math.max(1, sr.width);
+            dir = sx < 0.5 ? -1 : 1;
+        }
+        const last = session.views.length - 1;
+        if (dir > 0) {
+            if (session.index < last) turn(1);
+        } else {
+            if (session.index > 0) turn(-1);
+            else turn(1);   /* с обложки/первой страницы клик всё равно вперёд */
+        }
     });
 
     /* Свайпы на телефоне. */
@@ -508,6 +676,12 @@ function ensureUi() {
         const tag = target && target.tagName;
         if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || (target && target.isContentEditable)) return;
 
+        if (e.key === 'f' || e.key === 'F' || e.key === 'а' || e.key === 'А') {
+            if (e.ctrlKey || e.metaKey || e.altKey) return;
+            e.preventDefault();
+            toggleFullscreen();
+            return;
+        }
         if (e.key === 'ArrowRight' || e.key === 'PageDown' || e.key === ' ') {
             e.preventDefault();
             turn(1);
@@ -533,18 +707,146 @@ function ensureUi() {
     return ui;
 }
 
+/* ------------------------------------------------------- полноэкранный режим */
+
+function fsElement() {
+    return document.fullscreenElement || document.webkitFullscreenElement || null;
+}
+
+function isFsActive() {
+    if (!ui || !ui.reader) return false;
+    return fsElement() === ui.reader || ui.reader.classList.contains('is-pseudo-fs');
+}
+
+function updateFsButton() {
+    if (!ui) return;
+    const active = isFsActive();
+    [ui.fsBtn, ui.fsBarBtn].forEach((btn) => {
+        if (!btn) return;
+        btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+        btn.title = active ? 'Выйти из полноэкранного режима (Esc / F)' : 'Во весь экран (F)';
+        btn.setAttribute('aria-label', active ? 'Выйти из полноэкранного режима' : 'Во весь экран');
+        const label = btn.querySelector('.reader-fs-label');
+        if (label) label.textContent = active ? 'Свернуть' : 'Во весь экран';
+    });
+}
+
+function refreshFsLayout() {
+    /* после смены режима (шапка скрылась) пересчитать размер книги */
+    requestAnimationFrame(() => {
+        if (current && !current.closed) layoutBook(current);
+    });
+}
+
+function onFsChange() {
+    if (!ui) return;
+    if (fsElement() === ui.reader) ui.reader.classList.remove('is-pseudo-fs');
+    updateFsButton();
+    refreshFsLayout();
+}
+
+function enterPseudoFs() {
+    if (!ui || !ui.reader) return;
+    /* iOS Safari не умеет fullscreen для элементов — разворачиваем панель на
+       весь экран (100dvh, без шапки), как настоящий полноэкранный режим. */
+    ui.reader.classList.add('is-pseudo-fs');
+    updateFsButton();
+    refreshFsLayout();
+}
+
+function toggleFullscreen() {
+    if (!ui || !ui.reader) return;
+    const el = ui.reader;
+    if (fsElement() === el) {
+        const ex = document.exitFullscreen || document.webkitExitFullscreen;
+        if (ex) {
+            try {
+                const p = ex.call(document);
+                if (p && p.catch) p.catch(() => {});
+            } catch (e) {}
+        }
+        return;
+    }
+    if (el.classList.contains('is-pseudo-fs')) {
+        el.classList.remove('is-pseudo-fs');
+        updateFsButton();
+        refreshFsLayout();
+        return;
+    }
+    const req = el.requestFullscreen || el.webkitRequestFullscreen;
+    if (!req) { enterPseudoFs(); return; }
+    let settled = false;
+    try {
+        const p = req.call(el);
+        if (p && typeof p.then === 'function') {
+            p.then(() => { settled = true; onFsChange(); }).catch(() => {
+                if (!settled) enterPseudoFs();
+            });
+        } else {
+            setTimeout(() => {
+                if (fsElement() !== el && !el.classList.contains('is-pseudo-fs')) enterPseudoFs();
+            }, 250);
+        }
+    } catch (e) {
+        enterPseudoFs();
+    }
+}
+
+export function isFullscreen() {
+    return isFsActive();
+}
+
+export function exitFullscreen() {
+    if (!ui || !ui.reader) return;
+    const el = ui.reader;
+    if (el.classList.contains('is-pseudo-fs')) {
+        el.classList.remove('is-pseudo-fs');
+        updateFsButton();
+        refreshFsLayout();
+    }
+    if (fsElement() === el) {
+        const ex = document.exitFullscreen || document.webkitExitFullscreen;
+        if (ex) {
+            try {
+                const p = ex.call(document);
+                if (p && p.catch) p.catch(() => {});
+            } catch (e) {}
+        }
+    }
+}
+
 function updateCounter(session) {
     const view = session.views[session.index];
     if (!view) return;
     const total = session.numPages || 0;
     const pages = [view.left, view.right].filter(Boolean);
-    const label = pages.length > 1 ? pages[0] + '–' + pages[1] : String(pages[0] || 1);
-    ui.count.textContent = label + ' / ' + total;
+    if (ui.pageInput) {
+        const value = String(pages[0] || 1);
+        if (document.activeElement !== ui.pageInput || ui.pageInput.value !== value) {
+            ui.pageInput.value = value;
+            ui.pageInput.maxLength = String(total || 1).length + 1;
+            ui.pageInput.disabled = !total;
+        }
+    }
+    ui.count.textContent = '/ ' + total;
     ui.prev.disabled = session.index <= 0;
     ui.next.disabled = session.index >= session.views.length - 1;
     const spread = session.mode === 'spread';
     ui.spreadBtn.textContent = spread ? 'Одна страница' : 'Разворот';
     ui.spreadBtn.setAttribute('aria-pressed', spread ? 'true' : 'false');
+}
+
+function jumpToPageInput() {
+    const session = current;
+    if (!session || session.closed || !session.numPages || !ui.pageInput) return;
+    let n = parseInt(String(ui.pageInput.value).replace(/[^\d]/g, ''), 10);
+    if (!isFinite(n)) { updateCounter(session); return; }
+    n = Math.max(1, Math.min(session.numPages, n));
+    const idx = findViewIndex(session.views, n);
+    if (idx === session.index) { updateCounter(session); return; }
+    const dir = idx > session.index ? 1 : -1;
+    finishFlipNow(session);
+    showView(session, idx, dir);
 }
 
 function showLoading(session, text, note) {
@@ -594,6 +896,39 @@ function layoutBook(session) {
 
 /* ------------------------------------------------------------------ показ */
 
+/* Заранее загружает и декодирует картинку, хранит ссылку в session.preloaded
+ * (LRU до 24 картинок), чтобы смена src на странице была мгновенной и без
+ * подвисаний на декодировании AVIF. */
+function preloadImage(session, url) {
+    const hit = session.preloaded.get(url);
+    if (hit) {
+        session.preloaded.delete(url);
+        session.preloaded.set(url, hit);
+        return hit.promise;
+    }
+    const img = new Image();
+    img.decoding = 'async';
+    const promise = new Promise((resolve, reject) => {
+        let done = false;
+        const ok = () => { if (!done) { done = true; resolve(img); } };
+        const bad = () => { if (!done) { done = true; reject(new Error('страница не загрузилась')); } };
+        img.onload = ok;
+        img.onerror = bad;
+        img.src = url;
+        if (img.decode) {
+            img.decode().then(ok, () => { if (img.complete && img.naturalWidth) ok(); });
+        }
+        setTimeout(() => { if (!done && img.complete && img.naturalWidth) ok(); }, 4000);
+    });
+    /* не оставляем необработанный reject, если картинку никто не ждёт */
+    promise.catch(() => {});
+    session.preloaded.set(url, { img, promise });
+    if (session.preloaded.size > 24) {
+        session.preloaded.delete(session.preloaded.keys().next().value);
+    }
+    return promise;
+}
+
 function setLeaf(session, side, pageNo, seq, jobs) {
     const leaf = side === 'left' ? ui.leafLeft : ui.leafRight;
     const img = side === 'left' ? ui.imgLeft : ui.imgRight;
@@ -606,18 +941,25 @@ function setLeaf(session, side, pageNo, seq, jobs) {
     }
 
     leaf.hidden = false;
+    const hadError = leaf.classList.contains('is-error');
     leaf.classList.remove('is-error');
-    const same = img.dataset.page === String(pageNo) && img.getAttribute('src');
-    if (!same) {
-        leaf.classList.add('is-loading');
-        img.dataset.page = String(pageNo);
-        img.removeAttribute('src');
-    }
+    /* Старая страница остаётся на экране, пока новая не декодирована:
+       скелетон только если показывать пока нечего. */
+    if (!img.getAttribute('src') || hadError) leaf.classList.add('is-loading');
 
     const job = getPageUrl(session, pageNo)
         .then((url) => {
             if (session.closed || seq !== session.seq) return null;
-            return waitImage(leaf, img, url, pageNo);
+            return preloadImage(session, url).then(() => {
+                if (session.closed || seq !== session.seq) return false;
+                leaf.classList.remove('is-loading', 'is-error');
+                if (img.dataset.page !== String(pageNo) || img.src !== url) {
+                    img.src = url;
+                    img.alt = 'Страница ' + pageNo;
+                    img.dataset.page = String(pageNo);
+                }
+                return true;
+            });
         })
         .catch((err) => {
             if (session.closed || seq !== session.seq) return;
@@ -625,59 +967,316 @@ function setLeaf(session, side, pageNo, seq, jobs) {
             leaf.classList.remove('is-loading');
             leaf.classList.add('is-error');
             if (!session.shownOnce) fail(session, err);
+            /* AVIF не открылся (старый браузер/битый файл) — переключаемся
+             * на запасной WebP и перерисовываем разворот. */
+            if (session.staticObj && session.staticObj.fallback &&
+                session.staticObj.ext !== session.staticObj.fallback && !session.fallbackRetry) {
+                session.fallbackRetry = true;
+                session.staticObj.ext = session.staticObj.fallback;
+                session.preloaded.clear();
+                showView(session, session.index, 0);
+            }
         });
 
     jobs.push(job);
 }
 
-function waitImage(leaf, img, url, pageNo) {
-    return new Promise((resolve) => {
-        let settled = false;
-        const finish = () => {
-            if (settled) return;
-            settled = true;
-            leaf.classList.remove('is-loading');
-            resolve();
-        };
-        img.onload = finish;
-        img.onerror = () => {
-            leaf.classList.remove('is-loading');
-            leaf.classList.add('is-error');
-            finish();
-        };
-        img.alt = 'Страница ' + pageNo;
-        img.src = url;
-        if (img.decode) img.decode().then(finish, finish);
-        setTimeout(finish, 2500);
+/* ------------------------------------------------- копирование текста страниц */
+
+function textPageUrl(session, pageNo) {
+    const st = session.staticObj;
+    const base = st.dir + 'txt/' + String(pageNo).padStart(st.digits, '0') + '.txt';
+    return st.rev ? base + '?r=' + encodeURIComponent(st.rev) : base;
+}
+
+function loadPageText(session, pageNo) {
+    if (!session.textPromises) {
+        session.textPromises = new Map();
+        session.textReady = new Map();
+    }
+    if (session.textPromises.has(pageNo)) return session.textPromises.get(pageNo);
+    let p;
+    if (session.staticObj) {
+        p = fetch(textPageUrl(session, pageNo), { priority: 'low' })
+            .then((r) => (r.ok ? r.text() : ''))
+            .catch(() => '');
+    } else if (session.pdf) {
+        p = Promise.resolve()
+            .then(() => session.docPromise)
+            .then(() => session.pdf.getPage(pageNo))
+            .then((page) => page.getTextContent())
+            .then((tc) => {
+                let out = '';
+                for (const it of tc.items) {
+                    if (!it.str) continue;
+                    out += it.str + (it.hasEOL ? '\n' : ' ');
+                }
+                return out;
+            })
+            .catch(() => '');
+    } else {
+        p = Promise.resolve('');
+    }
+    const promise = p.then((raw) => {
+        const text = String(raw || '').trim();
+        session.textReady.set(pageNo, text);
+        return text;
+    });
+    session.textPromises.set(pageNo, promise);
+    return promise;
+}
+
+function legacyCopy(text) {
+    try {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.setAttribute('readonly', '');
+        ta.style.cssText = 'position:fixed;left:-9999px;top:0;opacity:0';
+        document.body.appendChild(ta);
+        ta.select();
+        ta.setSelectionRange(0, text.length);
+        const ok = document.execCommand('copy');
+        ta.remove();
+        return ok;
+    } catch (e) {
+        return false;
+    }
+}
+
+function copyToClipboard(text) {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+        try {
+            return navigator.clipboard.writeText(text).then(() => true, () => legacyCopy(text));
+        } catch (e) { /* fallthrough */ }
+    }
+    return Promise.resolve(legacyCopy(text));
+}
+
+let readerToastTimer = null;
+function readerToast(text) {
+    const el = document.getElementById('toast');
+    if (!el) return;
+    el.textContent = text;
+    el.classList.add('is-visible');
+    clearTimeout(readerToastTimer);
+    readerToastTimer = setTimeout(() => el.classList.remove('is-visible'), 2200);
+}
+
+function copyCurrentText() {
+    const session = current;
+    if (!session || session.closed || !session.views.length) return;
+    const view = session.views[session.index];
+    if (!view) return;
+    const pages = [view.left, view.right].filter(Boolean);
+    if (!session.textReady) { session.textPromises = new Map(); session.textReady = new Map(); }
+
+    const label = pages.length > 1 ? 'Текст страниц ' + pages[0] + '–' + pages[pages.length - 1] + ' скопирован' : 'Текст страницы ' + pages[0] + ' скопирован';
+
+    /* Если текст уже подгружен — копируем синхронно в жесте клика (важно для
+       Safari/iOS: clipboard.writeText требует пользовательского жеста). */
+    const ready = pages.every((p) => session.textReady.has(p));
+    const finish = (text) => {
+        if (!text) {
+            readerToast('На этой странице нет текстового слоя (скан)');
+            return;
+        }
+        copyToClipboard(text).then((ok) => {
+            readerToast(ok ? label : 'Не удалось скопировать текст');
+        });
+    };
+    if (ready) {
+        finish(pages.map((p) => session.textReady.get(p)).filter(Boolean).join('\n\n').trim());
+        return;
+    }
+    if (ui.copyBtn) ui.copyBtn.classList.add('is-busy');
+    Promise.all(pages.map((p) => loadPageText(session, p))).then((list) => {
+        if (ui.copyBtn) ui.copyBtn.classList.remove('is-busy');
+        finish(list.filter(Boolean).join('\n\n').trim());
+    }).catch(() => {
+        if (ui.copyBtn) ui.copyBtn.classList.remove('is-busy');
+        readerToast('Не удалось загрузить текст');
     });
 }
 
+/* Плавный переворот для одиночной страницы/краевых разворотов на Web
+   Animations API: opacity и translate3d, мягкая кривая сайта. */
 function pulseTurn(session, dir) {
     if (!ui || !dir) return;
-    const cls = dir > 0 ? 'turn-next' : 'turn-prev';
-    ui.book.classList.remove('turn-next', 'turn-prev');
-    /* перезапуск CSS-анимации */
-    void ui.book.offsetWidth;
-    ui.book.classList.add(cls);
-    const done = () => {
-        ui.book.classList.remove(cls);
-        ui.book.removeEventListener('animationend', done);
+    if (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+    const book = ui.book;
+    if (typeof book.animate !== 'function') return;
+    try {
+        if (book.getAnimations) {
+            for (const a of book.getAnimations()) {
+                try { a.cancel(); } catch (e) {}
+            }
+        }
+        const single = session.mode !== 'spread';
+        const from = dir > 0
+            ? (single ? 'translate3d(7%, 0, 0)' : 'translate3d(2.4%, 0, 0)')
+            : (single ? 'translate3d(-7%, 0, 0)' : 'translate3d(-2.4%, 0, 0)');
+        book.animate(
+            [
+                { opacity: 0.35, transform: from },
+                { opacity: 1, transform: 'translate3d(0, 0, 0)' }
+            ],
+            { duration: single ? 360 : 300, easing: 'cubic-bezier(.33, .05, .2, 1)' }
+        );
+    } catch (e) { /* очень старый браузер — просто без анимации */ }
+}
+
+/* Может ли текущий переход быть настоящим книжным переворотом (два полных
+   разворота со страницами слева и справа). */
+function canFlip(session, prevView, nextView, dir) {
+    if (!session.staticObj || !dir) return false;
+    if (!ui || !ui.flip || !ui.flipLeaf || typeof ui.flipLeaf.animate !== 'function') return false;
+    if (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) return false;
+    if (!prevView || !nextView) return false;
+    return !!(prevView.left && prevView.right && nextView.left && nextView.right);
+}
+
+function setLeafImage(img, url, pageNo) {
+    if (img.src !== url) img.src = url;
+    img.dataset.page = String(pageNo);
+    img.alt = 'Страница ' + pageNo;
+}
+
+function finishFlipNow(session) {
+    const fl = session && session.flip;
+    if (!fl) return;
+    session.flip = null;
+    try { if (fl.anim) fl.anim.cancel(); } catch (e) {}
+    try { fl.finalize(); } catch (e) {}
+    if (ui && ui.flipLeaf && ui.flipLeaf.getAnimations) {
+        for (const a of ui.flipLeaf.getAnimations()) { try { a.cancel(); } catch (e) {} }
+    }
+    if (ui && ui.flip) ui.flip.hidden = true;
+}
+
+/*
+ * Настоящий переворот листа (spread). Под листом лежит уже новый разворот:
+ * «внешняя» его страница показана сразу, а внутренняя нарисована на обороте
+ * переворачиваемого листа. После анимации лист убирается, и под ним уже
+ * ровно то, что должно остаться.
+ */
+async function flipSpread(session, prevView, nextView, seq, dir) {
+    const fwd = dir > 0;
+    const frontPage = fwd ? prevView.right : prevView.left;
+    const backPage = fwd ? nextView.left : nextView.right;
+    const underPage = fwd ? nextView.right : nextView.left;
+
+    let urls;
+    try {
+        urls = await Promise.all([
+            getPageUrl(session, frontPage),
+            getPageUrl(session, backPage),
+            getPageUrl(session, underPage)
+        ]);
+        if (session.closed || seq !== session.seq) return;
+        await Promise.all(urls.map((u) => preloadImage(session, u)));
+    } catch (err) {
+        if (session.closed || seq !== session.seq) return;
+        /* не смогли подготовить переворот — показываем разворот обычным путём */
+        showView(session, session.index, 0);
+        return;
+    }
+    if (session.closed || seq !== session.seq) return;
+    const [frontUrl, backUrl, underUrl] = urls;
+
+    if (fwd) setLeafImage(ui.imgRight, underUrl, underPage);
+    else setLeafImage(ui.imgLeft, underUrl, underPage);
+
+    const showFace = (front) => {
+        ui.flipFrontImg.parentNode.hidden = !front;
+        ui.flipBackImg.parentNode.hidden = front;
     };
-    ui.book.addEventListener('animationend', done);
-    setTimeout(done, 500);
+    ui.flipFrontImg.src = frontUrl;
+    ui.flipBackImg.src = backUrl;
+    ui.flip.hidden = false;
+
+    let done = false;
+    const finalize = () => {
+        if (done) return;
+        done = true;
+        if (fwd) setLeafImage(ui.imgLeft, backUrl, backPage);
+        else setLeafImage(ui.imgRight, backUrl, backPage);
+        ui.flip.hidden = true;
+    };
+    const record = { finalize, anim: null };
+    session.flip = record;
+
+    /* Две фазы 2D-складки вокруг корешка: страница «закрывается» к центру
+     * (scaleX 1→0), затем её оборот «раскрывается» уже на другой половине
+     * (scaleX 0→1) с мягким замедлением. Только transform/opacity — быстро
+     * даже на слабых телефонах. */
+    let anim = null;
+    try {
+        showFace(true);
+        ui.flip.style.left = fwd ? '50%' : '0';
+        ui.flipLeaf.style.transformOrigin = fwd ? 'left center' : 'right center';
+        anim = ui.flipLeaf.animate(
+            [
+                { transform: 'scaleX(1)', opacity: 1 },
+                { transform: 'scaleX(0)', opacity: 0.9 }
+            ],
+            { duration: 190, easing: 'cubic-bezier(.42, 0, .58, 1)', fill: 'forwards' }
+        );
+        record.anim = anim;
+        await anim.finished;
+    } catch (e) { /* отменили */ }
+
+    if (session.flip !== record) {
+        finalize();
+        return;
+    }
+    try {
+        showFace(false);
+        ui.flip.style.left = fwd ? '0' : '50%';
+        ui.flipLeaf.style.transformOrigin = fwd ? 'right center' : 'left center';
+        const anim2 = ui.flipLeaf.animate(
+            [
+                { transform: 'scaleX(0)', opacity: 0.9 },
+                { transform: 'scaleX(1)', opacity: 1 }
+            ],
+            { duration: 250, easing: 'cubic-bezier(.22, .61, .36, 1)', fill: 'forwards' }
+        );
+        record.anim = anim2;
+        await anim2.finished;
+    } catch (e) { /* отменили */ }
+
+    if (session.flip === record) {
+        session.flip = null;
+        finalize();
+        try { if (record.anim) record.anim.cancel(); } catch (e) {}
+    } else {
+        finalize();
+    }
 }
 
 function showView(session, idx, dir) {
     if (!session.views.length) return Promise.resolve();
+    const prevIndex = session.index;
+    const prevView = session.views[prevIndex];
     const seq = ++session.seq;
     idx = Math.max(0, Math.min(session.views.length - 1, idx));
-    session.index = idx;
     const view = session.views[idx];
     if (!view) return Promise.resolve();
+
+    if (session.flip) finishFlipNow(session);
+    session.index = idx;
 
     saveProgress(session, firstPageOf(view));
     updateCounter(session);
     layoutBook(session);
+    for (const p of [view.left, view.right]) if (p) loadPageText(session, p).catch(() => {});
+
+    if (prevIndex !== idx && canFlip(session, prevView, view, dir)) {
+        return flipSpread(session, prevView, view, seq, dir).then(() => {
+            if (session.closed || seq !== session.seq) return;
+            if (!session.shownOnce) revealReader(session);
+            schedulePrefetch(session);
+        });
+    }
 
     const jobs = [];
     setLeaf(session, 'left', view.left, seq, jobs);
@@ -743,13 +1342,14 @@ function onResize() {
 
 function schedulePrefetch(session) {
     clearTimeout(session.prefetchTimer);
+    clearTimeout(session.prefetch2Timer);
     /* Заранее готовим только следующий разворот и только когда поток
      * свободен: на слабом телефоне рендер нескольких страниц подряд
      * подвешивал листание (каждый кадр — canvas 1600px + JPEG). */
     session.prefetchTimer = setTimeout(() => {
         const idle = window.requestIdleCallback || ((fn) => setTimeout(fn, 0));
-        idle(() => prefetchAround(session), { timeout: 1200 });
-    }, 380);
+        idle(() => prefetchAround(session), { timeout: 500 });
+    }, 180);
 }
 
 function skipPrefetch() {
@@ -760,13 +1360,37 @@ function skipPrefetch() {
 }
 
 async function prefetchAround(session) {
-    if (session.closed || !session.pdf || skipPrefetch()) return;
-    const targets = [];
+    if (session.closed || skipPrefetch()) return;
     const next = session.views[session.index + 1];
-    if (next) {
-        for (const p of [next.left, next.right]) {
-            if (p && !session.images.has(p) && !session.pending.has(p)) targets.push(p);
+    if (!next) return;
+
+    if (session.staticObj) {
+        /* Готовые AVIF/WebP: декодируем в Image и держим ссылку в кэше,
+         * чтобы при перелистывании картинка уже была готова к показу. */
+        const loadView = (v) => {
+            if (!v) return;
+            for (const p of [v.left, v.right]) {
+                if (p) {
+                    preloadImage(session, staticPageUrl(session, p)).catch(() => {});
+                    loadPageText(session, p).catch(() => {});
+                }
+            }
+        };
+        loadView(next);
+        clearTimeout(session.prefetch2Timer);
+        const next2 = session.views[session.index + 2];
+        if (next2) {
+            session.prefetch2Timer = setTimeout(() => {
+                if (!session.closed) loadView(next2);
+            }, 800);
         }
+        return;
+    }
+
+    if (!session.pdf) return;
+    const targets = [];
+    for (const p of [next.left, next.right]) {
+        if (p && !session.images.has(p) && !session.pending.has(p)) targets.push(p);
     }
     for (let i = 0; i < targets.length; i += 1) {
         if (session.closed) return;
@@ -865,7 +1489,7 @@ function sanitizeFileName(name) {
 }
 
 async function runCut(session) {
-    if (!session || session.closed || !session.pdf) {
+    if (!session || session.closed || (!session.pdf && !session.staticObj)) {
         ui.cutHint.textContent = 'Книга ещё не готова — подожди пару секунд.';
         return;
     }
@@ -890,7 +1514,9 @@ async function runCut(session) {
         for (let i = 0; i < pages.length; i += 1) {
             if (seq !== ui.cutSeq || session.closed) return;
             ui.cutStatus.textContent = 'Страница ' + pages[i] + ' (' + (i + 1) + ' из ' + total + ')';
-            const out = await renderCanvasToBlob(session, pages[i], CUT_LONG, CUT_JPEG_Q);
+            const out = session.staticObj
+                ? await staticPageToJpeg(session, pages[i])
+                : await renderCanvasToBlob(session, pages[i], CUT_LONG, CUT_JPEG_Q);
             const jpeg = new Uint8Array(await out.blob.arrayBuffer());
             rendered.push({
                 jpeg,
@@ -954,6 +1580,51 @@ function jpegSize(u8) {
 
 /* ------------------------------------------------------------ запуск/сброс */
 
+function loadImageEl(url, cors) {
+    return new Promise((resolve, reject) => {
+        const img = new Image();
+        if (cors) img.crossOrigin = 'anonymous';
+        img.onload = () => resolve(img);
+        img.onerror = () => reject(new Error('страница не загрузилась'));
+        img.src = url;
+    });
+}
+
+/* Страница готовой книги (WebP) → JPEG через canvas: для сборки вырезанного PDF.
+ * CORS с GitHub Pages (*) позволяет читать canvas без «порчи». */
+async function staticPageToJpeg(session, pageNo) {
+    const url = staticPageUrl(session, pageNo);
+    let img;
+    try {
+        img = await loadImageEl(url, true);
+    } catch (e) {
+        /* Если в старом кэше Service Worker лежит opaque-ответ (картинка
+         * грузилась обычным <img> без CORS), CORS-запрос к тому же URL
+         * упрётся в него. Пробуем уникальный URL — гарантированно мимо кэша. */
+        const sep = url.indexOf('?') === -1 ? '?' : '&';
+        img = await loadImageEl(url + sep + 'cb=' + Date.now(), true);
+    }
+    const nw = img.naturalWidth || 1191;
+    const nh = img.naturalHeight || 1592;
+    const k = Math.min(1, CUT_LONG / Math.max(nw, nh));
+    const w = Math.max(1, Math.round(nw * k));
+    const h = Math.max(1, Math.round(nh * k));
+    const canvas = document.createElement('canvas');
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext('2d', { alpha: false });
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, w, h);
+    ctx.drawImage(img, 0, 0, w, h);
+    const blob = await new Promise((resolve, reject) => {
+        canvas.toBlob((b) => (b ? resolve(b) : reject(new Error('canvas.toBlob'))), 'image/jpeg', CUT_JPEG_Q);
+    });
+    canvas.width = 0;
+    canvas.height = 0;
+    const dpi = session.staticObj.dpi || 144;
+    return { blob, ptW: nw * 72 / dpi, ptH: nh * 72 / dpi };
+}
+
 function createSession(book) {
     const driveId = String(book.driveId || '').trim();
     return {
@@ -981,8 +1652,14 @@ function createSession(book) {
         pending: new Map(),
         chunkCache: new Map(),
         chunkInflight: new Map(),
+        seqPrefetch: 1,
+        seqTarget: 0,
         renderChain: Promise.resolve(),
         prefetchTimer: null,
+        prefetch2Timer: null,
+        fallbackRetry: false,
+        preloaded: new Map(),
+        flip: null,
         abortController: null
     };
 }
@@ -1028,6 +1705,48 @@ async function start(session) {
     session.docError = null;
 
     showLoading(session, 'Открываем книгу…');
+
+    /* Быстрый путь: страницы книги заранее сконвертированы в WebP и лежат
+     * на отдельном статическом хостинге (репо mypars-books). pdf.js, Drive
+     * и прокси тут вообще не нужны. */
+    const found = await findStatic(session);
+    if (session.closed) return;
+    if (found) {
+        const manifest = found.manifest;
+        const cleanExt = (v, d) => String(v || d).replace(/[^a-z0-9]/gi, '') || d;
+        let ext = cleanExt(manifest.ext, 'webp');
+        const fallback = manifest.fallback ? cleanExt(manifest.fallback, '') : '';
+        let usable = true;
+        if (ext === 'avif') {
+            const ok = await supportsAvif();
+            if (!ok) {
+                /* Старый браузер без AVIF: если есть WebP — берём его,
+                   иначе идём обычным путём через pdf.js. */
+                if (fallback) ext = fallback;
+                else usable = false;
+            }
+        }
+        if (usable) {
+            session.staticObj = {
+                dir: found.dir,
+                pages: Number(manifest.pages),
+                ext,
+                fallback,
+                rev: manifest.rev != null ? String(manifest.rev) : '',
+                w: Number(manifest.w) || 1000,
+                h: Number(manifest.h) || 1337,
+                dpi: Number(manifest.dpi) || 144,
+                digits: Number(manifest.digits) || 3
+            };
+            session.numPages = session.staticObj.pages;
+            session.aspect = session.staticObj.w / session.staticObj.h;
+            session.mode = chooseMode(session);
+            session.views = buildViews(session.mode, session.numPages);
+            const saved = readProgress(session.driveId);
+            await showView(session, findViewIndex(session.views, saved), 0);
+            return;
+        }
+    }
 
     const metaPromise = idbGet(DB_META, metaKey(session.driveId));
     session.metaPromise = metaPromise;
@@ -1119,6 +1838,8 @@ function fail(session, err) {
 export async function open(book) {
     ensureUi();
     if (current) close();
+    if (ui.reader.classList.contains('is-pseudo-fs')) ui.reader.classList.remove('is-pseudo-fs');
+    updateFsButton();
     const session = createSession(book);
     current = session;
     session.mode = chooseMode(session);
@@ -1128,9 +1849,24 @@ export async function open(book) {
 export function close() {
     const session = current;
     current = null;
+    if (ui && ui.reader) {
+        if (fsElement() === ui.reader) {
+            const ex = document.exitFullscreen || document.webkitExitFullscreen;
+            if (ex) {
+                try {
+                    const p = ex.call(document);
+                    if (p && p.catch) p.catch(() => {});
+                } catch (e) {}
+            }
+        }
+        ui.reader.classList.remove('is-pseudo-fs');
+        updateFsButton();
+    }
     if (session) {
         session.closed = true;
+        try { finishFlipNow(session); } catch (e) {}
         clearTimeout(session.prefetchTimer);
+        clearTimeout(session.prefetch2Timer);
         if (ui && ui.cutSeq) ui.cutSeq += 1;
         if (session.transport) { try { session.transport.abort(); } catch (e) {} }
         if (session.task) { try { session.task.destroy(); } catch (e) {} }
@@ -1138,6 +1874,9 @@ export function close() {
             try { URL.revokeObjectURL(entry.url); } catch (e) {}
         }
         session.images.clear();
+        if (session.preloaded) session.preloaded.clear();
+        if (session.textPromises) session.textPromises.clear();
+        if (session.textReady) session.textReady.clear();
     }
     if (ui) {
         ui.rd.hidden = true;
@@ -1148,7 +1887,14 @@ export function close() {
         ui.imgRight.removeAttribute('src');
         delete ui.imgLeft.dataset.page;
         delete ui.imgRight.dataset.page;
-        ui.book.classList.remove('turn-next', 'turn-prev');
+        if (ui.book.getAnimations) {
+            for (const a of ui.book.getAnimations()) { try { a.cancel(); } catch (e) {} }
+        }
+        if (ui.flip) ui.flip.hidden = true;
+        if (ui.flipLeaf && ui.flipLeaf.getAnimations) {
+            for (const a of ui.flipLeaf.getAnimations()) { try { a.cancel(); } catch (e) {} }
+        }
+        if (ui.pageInput) ui.pageInput.disabled = false;
     }
 }
 

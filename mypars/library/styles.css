@@ -247,14 +247,13 @@ main,
     position: sticky;
     top: 0;
     z-index: 50;
-    background: color-mix(in srgb, var(--paper) 76%, transparent);
+    background: color-mix(in srgb, var(--paper) 91%, transparent);
     border-bottom: 1px solid transparent;
-    backdrop-filter: blur(14px) saturate(1.2);
     transition: border-color var(--fast) ease, background-color var(--fast) ease, box-shadow var(--fast) ease;
 }
 
 [data-theme="light"] .topbar {
-    background: color-mix(in srgb, var(--paper) 82%, transparent);
+    background: color-mix(in srgb, var(--paper) 93%, transparent);
 }
 
 .topbar.is-scrolled {
@@ -1060,8 +1059,7 @@ main,
 .reader-backdrop {
     position: absolute;
     inset: 0;
-    background: rgb(3 3 5 / .72);
-    backdrop-filter: blur(6px);
+    background: rgb(3 3 5 / .82);
     opacity: 0;
     transition: opacity var(--slow) var(--ease);
 }
@@ -1194,8 +1192,7 @@ main,
 }
 
 .add-dialog::backdrop {
-    background: rgb(3 3 5 / .7);
-    backdrop-filter: blur(5px);
+    background: rgb(3 3 5 / .8);
 }
 
 .add-dialog[open] { animation: dialog-in 440ms var(--ease); }
@@ -1295,7 +1292,6 @@ main,
     color: var(--ink);
     font-size: .85rem;
     box-shadow: var(--shadow-lg);
-    backdrop-filter: blur(10px);
     opacity: 0;
     pointer-events: none;
     transition: opacity .32s var(--ease), transform .32s var(--ease);
@@ -1442,7 +1438,6 @@ main,
     position: relative;
     display: flex;
     align-items: stretch;
-    transform-style: preserve-3d;
     will-change: transform, opacity;
     --leaves: 2;
 }
@@ -1511,6 +1506,55 @@ main,
     100% { background-position: -90% 0; }
 }
 
+/* Переворачиваемый лист (книжный переход): 2D-складка вокруг корешка,
+   один слой, две стороны, только композиторные transform/opacity. */
+.rd-flip {
+    position: absolute;
+    top: 0;
+    left: 50%;
+    width: 50%;
+    height: 100%;
+    z-index: 5;
+    pointer-events: none;
+    overflow: hidden;
+}
+.rd-flip[hidden] { display: none; }
+
+.rd-flip-leaf {
+    position: relative;
+    width: 100%;
+    height: 100%;
+    transform-origin: left center;
+    will-change: transform, opacity;
+}
+
+.rd-flip-face {
+    position: absolute;
+    inset: 0;
+    overflow: hidden;
+    background: #fff;
+}
+.rd-flip-face[hidden] { display: none; }
+.rd-flip-face img {
+    display: block;
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+    background: #fff;
+    user-select: none;
+    -webkit-user-drag: none;
+}
+.rd-flip-face::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    background: linear-gradient(to right, rgb(0 0 0 / .15), rgb(0 0 0 / .03) 7%, transparent 16%);
+}
+.rd-flip-back::after {
+    background: linear-gradient(to left, rgb(0 0 0 / .15), rgb(0 0 0 / .03) 7%, transparent 16%);
+}
+
 /* Страница не загрузилась — клик по ней повторяет попытку */
 .rd-leaf.is-error::before {
     content: "↻";
@@ -1525,24 +1569,14 @@ main,
     line-height: 1;
 }
 
-/* Переворот: новый разворот «влетает» из-за корешка */
-.rd-book.turn-next { animation: rdTurnNext 340ms cubic-bezier(.3, .05, .2, 1); }
-.rd-book.turn-prev { animation: rdTurnPrev 340ms cubic-bezier(.3, .05, .2, 1); }
-
-@keyframes rdTurnNext {
-    0% { opacity: .15; transform: translateX(4%) rotateY(-11deg); }
-    100% { opacity: 1; transform: none; }
-}
-@keyframes rdTurnPrev {
-    0% { opacity: .15; transform: translateX(-4%) rotateY(11deg); }
-    100% { opacity: 1; transform: none; }
-}
+/* Переворот делает Web Animations API в reader.js (только opacity/translate,
+   без 3D и без пересчёта слоёв). */
 
 /* Нижняя панель управления */
 .rd-bar {
     position: absolute;
     left: 50%;
-    bottom: 14px;
+    bottom: calc(14px + env(safe-area-inset-bottom, 0px));
     transform: translateX(-50%);
     z-index: 6;
     display: flex;
@@ -1550,17 +1584,15 @@ main,
     gap: 4px;
     padding: 5px 8px;
     border-radius: 999px;
-    background: rgb(15 16 20 / .86);
+    background: rgb(15 16 20 / .93);
     border: 1px solid rgb(255 255 255 / .08);
     box-shadow: 0 16px 38px -18px #000;
-    -webkit-backdrop-filter: blur(12px);
-    backdrop-filter: blur(12px);
     color: #ece7df;
     max-width: calc(100% - 16px);
 }
 
 [data-theme="light"] .rd-bar {
-    background: rgb(251 248 241 / .92);
+    background: rgb(251 248 241 / .96);
     border-color: rgb(26 23 20 / .1);
     box-shadow: 0 16px 34px -20px rgb(48 34 20 / .5);
     color: #1a1714;
@@ -1584,14 +1616,41 @@ main,
 .rd-nav:focus-visible { outline: 2px solid #c99a63; outline-offset: 1px; }
 .rd-nav:disabled { opacity: .35; cursor: default; }
 
-.rd-count {
-    min-width: 88px;
+.rd-pager {
+    display: inline-flex;
+    align-items: baseline;
+    gap: 4px;
+    padding: 0 2px;
+}
+
+.rd-page {
+    width: calc(3ch + 16px);
+    height: 30px;
     padding: 0 4px;
-    text-align: center;
-    font-size: .82rem;
+    border: 1px solid transparent;
+    border-radius: 8px;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    font-size: .84rem;
     font-weight: 700;
+    text-align: center;
+    font-variant-numeric: tabular-nums;
+    outline: none;
+    transition: border-color 180ms ease, background-color 180ms ease;
+}
+.rd-page:hover { border-color: rgb(201 154 99 / .28); }
+.rd-page:focus {
+    border-color: #c99a63;
+    background: rgb(201 154 99 / .12);
+}
+
+.rd-count {
+    font-size: .8rem;
+    font-weight: 600;
     font-variant-numeric: tabular-nums;
     white-space: nowrap;
+    opacity: .7;
 }
 
 .rd-sep {
@@ -1715,8 +1774,9 @@ main,
 
 /* На телефоне панель компактнее */
 @media (max-width: 640px) {
-    .rd-bar { bottom: 8px; gap: 2px; padding: 4px 6px; }
-    .rd-count { min-width: 72px; font-size: .78rem; }
+    .rd-bar { bottom: calc(8px + env(safe-area-inset-bottom, 0px)); gap: 2px; padding: 4px 6px; }
+    .rd-count { font-size: .74rem; }
+    .rd-page { width: calc(3ch + 12px); font-size: .8rem; height: 28px; }
     .rd-tool { padding: 0 9px; font-size: .76rem; }
     .rd-nav { width: 32px; height: 32px; }
     .rd-sep { margin: 0 2px; }
@@ -1727,9 +1787,78 @@ main,
 }
 
 @media (prefers-reduced-motion: reduce) {
-    .rd-book.turn-next,
-    .rd-book.turn-prev { animation: none; }
     .rd-leaf.is-loading .rd-skeleton { animation: none; }
     .rd-cut-bar { transition: none; }
     .rd-leaf img { transition: none; }
 }
+
+
+/* Плавность на телефонах и слабых GPU: тяжёлые постоянные анимации фона
+   и размытия (backdrop-filter) убраны, свечение фона статично. */
+@media (max-width: 900px), (pointer: coarse) {
+    .glow { animation: none !important; will-change: auto; }
+    .rd-leaf {
+        box-shadow:
+            0 18px 36px -22px rgb(0 0 0 / .75),
+            0 2px 6px rgb(0 0 0 / .3);
+    }
+}
+
+/* =========================================================================
+   Полноэкранный режим читалки
+   ========================================================================= */
+
+.reader-fs { min-height: 36px; padding: 0 13px; font-size: .82rem; }
+.reader-fs .ico-collapse { display: none; }
+.reader-fs[aria-pressed="true"] .ico-expand { display: none; }
+.reader-fs[aria-pressed="true"] .ico-collapse { display: inline; }
+
+/* Панель читалки занимает весь экран (Fullscreen API или фолбэк для iOS) */
+.reader:fullscreen,
+.reader:-webkit-full-screen,
+.reader.is-pseudo-fs { padding: 0; }
+
+.reader:fullscreen .reader-backdrop,
+.reader:-webkit-full-screen .reader-backdrop,
+.reader.is-pseudo-fs .reader-backdrop { display: none; }
+
+.reader:fullscreen .reader-panel,
+.reader:-webkit-full-screen .reader-panel,
+.reader.is-pseudo-fs .reader-panel {
+    width: 100%;
+    max-width: none;
+    height: 100%;
+    border-radius: 0;
+    border: 0;
+}
+
+@media (max-width: 640px) {
+    .reader-fs { padding: 0 10px; min-width: 38px; justify-content: center; }
+    .reader-fs-label { display: none; }
+}
+
+/* Кнопка полного экрана в нижней панели (доступна и в полноэкранном режиме) */
+.rd-fs-bar .ico-collapse { display: none; }
+.rd-fs-bar[aria-pressed="true"] .ico-expand { display: none; }
+.rd-fs-bar[aria-pressed="true"] .ico-collapse { display: inline; }
+
+/* В полноэкранном режиме шапка скрывается — книга занимает весь экран */
+.reader:fullscreen .reader-head,
+.reader:-webkit-full-screen .reader-head,
+.reader.is-pseudo-fs .reader-head { display: none; }
+
+.reader:fullscreen .reader-panel,
+.reader:-webkit-full-screen .reader-panel,
+.reader.is-pseudo-fs .reader-panel {
+    width: 100vw;
+    height: 100vh;
+    height: 100dvh;
+}
+
+.reader.is-pseudo-fs {
+    width: 100vw;
+    height: 100vh;
+    height: 100dvh;
+}
+
+.rd-copy-bar.is-busy { opacity: .45; pointer-events: none; }
