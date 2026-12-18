@@ -1,13 +1,6 @@
-/*
- * Библиотека - логика.
- *
- * Никаких зависимостей и сборки: файл подключается напрямую.
- * Данные книг - в books.js, добавленные вручную - в localStorage.
- */
 (function () {
     'use strict';
 
-    /* ------------------------------------------------------------- константы */
 
     var KEYS = {
         theme: 'library.theme',
@@ -22,7 +15,6 @@
 
     var collator = new Intl.Collator('ru', { sensitivity: 'base' });
 
-    /* ------------------------------------------------------------- элементы */
 
     var el = {
         topbar: document.getElementById('topbar'),
@@ -65,6 +57,7 @@
         addCourse: document.getElementById('add-course'),
         addExport: document.getElementById('add-export'),
         addSubmit: document.getElementById('add-submit'),
+        addAuthNote: document.getElementById('add-auth-note'),
         addNoteLocal: document.getElementById('add-note-local'),
         addNoteShared: document.getElementById('add-note-shared'),
 
@@ -88,8 +81,6 @@
         activeId: null
     };
 
-    /* localStorage мог остаться от старой версии или быть испорчен -
-       приводим данные к ожидаемому виду, чтобы интерфейс не падал. */
     if (!Array.isArray(state.favorites)) state.favorites = [];
     if (!state.last || typeof state.last !== 'object' || !state.last.id) state.last = null;
 
@@ -103,7 +94,6 @@
     var gridRendered = false;
     var hashTimer = null;
 
-    /* ------------------------------------------------------------- утилиты */
 
     function readJSON(key, fallback) {
         try {
@@ -127,7 +117,7 @@
     function store(key, value) {
         try {
             localStorage.setItem(key, String(value));
-        } catch (e) { /* приватный режим - просто не запоминаем */ }
+        } catch (e) { }
     }
 
     function plural(n, one, few, many) {
@@ -172,7 +162,6 @@
         return 'https://drive.google.com/file/d/' + id + '/view';
     }
 
-    /* ------------------------------------------------------------- общая библиотека */
 
     function apiUrl() {
         return String(window.LIBRARY_API || '').trim();
@@ -180,6 +169,30 @@
 
     function isShared() {
         return !!apiUrl();
+    }
+
+    /* Сессия доски пожеланий хранится в localStorage этого же origin. */
+    function authToken() {
+        try {
+            var raw = localStorage.getItem('nkse-session');
+            if (!raw) return '';
+            if (raw.charAt(0) === '{') {
+                var data = JSON.parse(raw);
+                return String((data && data.t) || '');
+            }
+            return raw;
+        } catch (e) {
+            return '';
+        }
+    }
+
+    function bookTextOk(value, max) {
+        var text = String(value || '').trim();
+        if (!text) return true;
+        if (max && text.length > max) return false;
+        if (!/^[A-Za-zА-Яа-яЁёІіЇїЄєҐґ0-9 .,:;!?'"()\-–—\/&+№«»]+$/.test(text)) return false;
+        if (/(бля|хуй|хуе|пизд|ебан|еба|сука|мудак|мудил|мразь|тварь|нацист|фашист|казино|casino|крипт|crypto|промокод|ставк[аи]|заработ|порн|porn|viagra|скачать|бесплатн|взлом|хакер|ддос|ddos|sql|инъекц|exploit|http|www\.|t\.me)/i.test(text)) return false;
+        return true;
     }
 
     function apiGetUrl(action) {
@@ -288,11 +301,6 @@
         });
     }
 
-    /*
-     * Статический снимок общего списка (books.json обновляет CI).
-     * Нужен только на первом визите, когда localStorage-кэша ещё нет:
-     * Apps Script отвечает секундами, а этот файл - за десятки миллисекунд.
-     */
     function loadBooksSnapshot() {
         return fetchWithTimeout('books.json', { method: 'GET' }, 3000)
             .then(function (response) {
@@ -311,7 +319,6 @@
                 return true;
             })
             .catch(function () {
-                /* Нет снимка - как раньше: живой список подтянется в фоне. */
                 return false;
             });
     }
@@ -324,6 +331,7 @@
             subject: book.subject,
             course: book.course,
             driveId: book.driveId,
+            token: authToken(),
             website: ''
         });
 
@@ -348,11 +356,6 @@
         }).catch(function (error) {
             if (error && error.fatal) throw error;
 
-            /*
-             * Браузер не дал прочитать ответ (CORS) - отправляем ещё раз
-             * «слепым» запросом. Дубля не будет: сервер проверяет driveId
-             * и возвращает уже существующую книгу.
-             */
             return fetch(api, Object.assign({ mode: 'no-cors' }, options)).then(function () {
                 return { ok: true, unknown: true };
             });
@@ -378,10 +381,9 @@
         if (!window.history || !history.replaceState) return;
         try {
             history.replaceState(null, '', value);
-        } catch (e) { /* file:// или запрет на изменение истории */ }
+        } catch (e) { }
     }
 
-    /* ------------------------------------------------------------- данные */
 
     function normalize(book, index) {
         var driveId = driveIdFrom(book.driveId || book.link || '');
@@ -458,7 +460,6 @@
         scheduleRender();
     }
 
-    /* ------------------------------------------------------------- сортировка */
 
     function compare(a, b) {
         if (state.sort === 'title') {
@@ -486,7 +487,6 @@
         return list.sort(compare);
     }
 
-    /* ------------------------------------------------------------- отрисовка */
 
     function scheduleRender() {
         if (renderFrame) return;
@@ -497,8 +497,6 @@
             render();
         });
 
-        /* В фоновой или перекрытой вкладке requestAnimationFrame может
-           не сработать вовсе. Без страховки интерфейс замирает навсегда. */
         renderFallback = setTimeout(function () {
             if (!renderFrame) return;
             cancelAnimationFrame(renderFrame);
@@ -633,11 +631,6 @@
         return measureCtx.measureText(text).width;
     }
 
-    /*
-     * Названия вроде "Обществознание" не влезают в узкую обложку и
-     * переносятся по буквам. Уменьшаем кегль ровно настолько, чтобы
-     * самое длинное слово поместилось целиком.
-     */
     function fitCoverTitles() {
         var titles = el.grid.querySelectorAll('.cover-title');
         Array.prototype.forEach.call(titles, function (node) {
@@ -817,10 +810,7 @@
         };
     }
 
-    /* ------------------------------------------------------------- читалка */
 
-    /* Книжная читалка (pdf.js) лежит отдельным модулем и грузится только
-       при первом открытии книги - сама страница библиотеки без неё легче. */
     var readerModule = null;
     function loadReaderModule() {
         if (!readerModule) {
@@ -836,8 +826,6 @@
         var book = findBook(id);
         if (!book) return;
 
-        /* Если читалка ещё закрывается - отменяем таймер, иначе он
-           спрячет панель уже после повторного открытия. */
         clearTimeout(closeTimer);
         closeTimer = null;
 
@@ -930,7 +918,6 @@
         toast('Книга удалена');
     });
 
-    /* ------------------------------------------------------------- поиск */
 
     el.search.addEventListener('input', function () {
         state.query = el.search.value;
@@ -959,7 +946,6 @@
         el.search.focus();
     });
 
-    /* ------------------------------------------------------------- тема */
 
     /* Общий ключ темы на меню, библиотеку и доску пожеланий. */
     var THEME_KEY = 'nkse-theme';
@@ -1001,7 +987,6 @@
         }
     });
 
-    /* ------------------------------------------------------------- добавление */
 
     function syncAddUi() {
         var shared = isShared();
@@ -1009,6 +994,7 @@
         el.addNoteShared.hidden = !shared;
         el.addSubmit.textContent = shared ? 'Опубликовать' : 'Добавить';
 
+        el.addAuthNote.hidden = !(shared && !authToken());
         if (shared) {
             el.addNoteShared.textContent = state.remoteModerated
                 ? 'Ссылка должна быть открыта по принципу «Все, у кого есть ссылка». Книга появится после проверки.'
@@ -1031,8 +1017,13 @@
         }
         el.addLinkError.hidden = true;
         el.addLink.classList.remove('is-invalid');
+        el.addTitle.classList.remove('is-invalid');
+        el.addAuthor.classList.remove('is-invalid');
+        el.addSubject.classList.remove('is-invalid');
+        el.addCourse.classList.remove('is-invalid');
         /* Служебная кнопка для ручной правки сайта - на общей библиотеке её не показываем. */
         el.addExport.hidden = isShared() || !hasLocalBooks();
+        el.addAuthNote.hidden = !(isShared() && !authToken());
         setSubmitting(false);
         syncAddUi();
         setTimeout(function () {
@@ -1066,8 +1057,10 @@
         el.addLink.classList.remove('is-invalid');
     });
 
-    el.addTitle.addEventListener('input', function () {
-        el.addTitle.classList.remove('is-invalid');
+    [el.addTitle, el.addAuthor, el.addSubject, el.addCourse].forEach(function (input) {
+        input.addEventListener('input', function () {
+            input.classList.remove('is-invalid');
+        });
     });
 
     function finishRemote(data) {
@@ -1128,6 +1121,15 @@
                 toast('Сегодня лимит добавлений исчерпан — попробуй завтра');
                 return;
             }
+            if (error && error.reason === 'no_session') {
+                el.addAuthNote.hidden = false;
+                toast('Войди, чтобы добавить книгу');
+                return;
+            }
+            if (error && error.reason === 'bad_book_text') {
+                toast('Недопустимые символы или слова — проверь поля книги');
+                return;
+            }
             toast('Не удалось отправить. Проверь интернет и попробуй ещё раз');
         });
     }
@@ -1176,16 +1178,43 @@
             return;
         }
 
+        var titleValue = el.addTitle.value;
+        var authorValue = el.addAuthor.value;
+        var subjectValue = el.addSubject.value;
+        var courseValue = el.addCourse.value;
+        var badField = null;
+        if (!bookTextOk(titleValue, 160)) badField = el.addTitle;
+        else if (!bookTextOk(authorValue, 160)) badField = el.addAuthor;
+        else if (!bookTextOk(subjectValue, 80)) badField = el.addSubject;
+        else if (!bookTextOk(courseValue, 60)) badField = el.addCourse;
+
+        if (badField) {
+            badField.classList.add('is-invalid');
+            badField.focus();
+            toast('Недопустимые символы или слова — проверь поля книги');
+            return;
+        }
+
         var book = {
             title: title,
-            author: el.addAuthor.value.trim(),
-            subject: el.addSubject.value.trim() || 'Без предмета',
-            course: el.addCourse.value.trim(),
+            author: authorValue.trim(),
+            subject: subjectValue.trim() || 'Без предмета',
+            course: courseValue.trim(),
             driveId: driveId,
             added: new Date().toISOString().slice(0, 10)
         };
 
         if (isShared()) {
+            if (!authToken()) {
+                el.addAuthNote.hidden = false;
+                toast('Войди, чтобы добавить книгу');
+                var authLink = el.addAuthNote.querySelector('a');
+                if (el.addAuthNote.scrollIntoView) {
+                    el.addAuthNote.scrollIntoView({ block: 'center', behavior: 'smooth' });
+                }
+                if (authLink) authLink.focus();
+                return;
+            }
             submitRemote(book);
         } else {
             submitLocal(book);
@@ -1247,7 +1276,6 @@
         return ok;
     }
 
-    /* ------------------------------------------------------------- клавиши */
 
     function isTyping(target) {
         if (!target) return false;
@@ -1305,7 +1333,6 @@
         }
     });
 
-    /* ------------------------------------------------------------- прокрутка */
 
     var scrollTick = false;
     window.addEventListener('scroll', function () {
@@ -1323,7 +1350,6 @@
         fitTimer = setTimeout(fitCoverTitles, 160);
     });
 
-    /* ------------------------------------------------------------- старт */
 
     function restoreSort() {
         var saved = null;
@@ -1355,11 +1381,6 @@
         });
     }
 
-    /*
-     * Живой список Apps Script отвечает 1-3 секунды и больше. Вызываем его
-     * только после загрузки страницы и в простое - первый кадр уже на экране,
-     * список к этому моменту показан из кэша или снимка books.json.
-     */
     function scheduleRemoteRefresh() {
         if (!isShared()) return;
 
@@ -1394,8 +1415,6 @@
         openFromHash();
         registerServiceWorker();
 
-        /* Первый кадр уже нарисован. Без кэша сразу тянем статический снимок
-           (десятки миллисекунд), живой Apps Script - позже, в простое. */
         var snapshot = state.remote.length ? Promise.resolve(false) : loadBooksSnapshot();
         snapshot.then(scheduleRemoteRefresh);
     }

@@ -1,4 +1,5 @@
 <!doctype html>
+
 <html lang="ru" data-theme="dark">
 <head>
     <meta charset="utf-8">
@@ -17,7 +18,7 @@
     <link rel="apple-touch-icon" href="icon-180.png">
     <link rel="preconnect" href="https://drive.google.com">
     <link rel="dns-prefetch" href="https://drive.google.com">
-    <link rel="stylesheet" href="styles.css?v=14">
+    <link rel="stylesheet" href="styles.css?v=16">
 
     <script>
         /*
@@ -176,7 +177,7 @@
     </div>
 </footer>
 
-<!-- Читалка -->
+
 <div class="reader" id="reader" hidden>
     <div class="reader-backdrop" data-close></div>
     <section class="reader-panel" role="dialog" aria-modal="true" aria-labelledby="reader-title">
@@ -219,7 +220,7 @@
                 <button class="btn btn-quiet reader-retry" id="reader-retry" type="button" hidden>Повторить</button>
             </div>
 
-            <!-- Книжная читалка: страницы рисует pdf.js, см. reader.js -->
+            
             <div class="rd" id="rd" hidden>
                 <div class="rd-stage" id="rd-stage">
                     <div class="rd-book" id="rd-book" aria-live="off">
@@ -231,7 +232,7 @@
                             <img id="rd-img-right" alt="" draggable="false" decoding="async">
                             <span class="rd-skeleton" aria-hidden="true"></span>
                         </figure>
-                        <!-- Переворачиваемый лист для плавного книжного перехода (spread) -->
+                        
                         <div class="rd-flip" id="rd-flip" hidden aria-hidden="true">
                             <div class="rd-flip-leaf" id="rd-flip-leaf">
                                 <div class="rd-flip-face rd-flip-front"><img id="rd-flip-front-img" alt="" draggable="false" decoding="async"></div>
@@ -282,7 +283,7 @@
     </section>
 </div>
 
-<!-- Добавление книги -->
+
 <dialog class="add-dialog" id="add-dialog">
     <form class="add-form" id="add-form" novalidate>
         <header class="add-head">
@@ -334,6 +335,10 @@
             </label>
         </div>
 
+        <p class="add-auth-note" id="add-auth-note" hidden>
+            Добавлять книги могут только вошедшие. <a href="../wishes/">Войти на доске пожеланий →</a>
+        </p>
+
         <footer class="add-actions">
             <button class="btn btn-quiet" type="button" id="add-export" hidden>Скопировать код</button>
             <button class="btn btn-solid" type="submit" id="add-submit">Добавить</button>
@@ -343,7 +348,7 @@
 
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
 
-<script src="books.js?v=14"></script>
-<script src="app.js?v=14"></script>
+<script src="books.js?v=16"></script>
+<script src="app.js?v=16"></script>
 </body>
 </html>

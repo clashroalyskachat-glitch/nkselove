@@ -1,64 +1,23 @@
-/*
- * НКСЭ — общий «сервер» на Google Apps Script.
- *
- * Один скрипт обслуживает две вещи, у них общая таблица и один адрес /exec:
- *   • библиотеку  — лист «Книги»     (action=list,   POST без board)
- *   • доску пожеланий — лист «Пожелания» (action=wishes, POST board=wishes)
- *   • авторизацию — ник и пароль, листы «Пользователи» и «Сессии»
- *                   (POST board=auth)
- *   • админку     — удаление и модерация (POST board=admin, пароль в
- *                   свойствах скрипта, см. раздел «АДМИНКА» внизу файла)
- *
- * Это бесплатный «сервер»: сайт на GitHub Pages не умеет сохранять данные,
- * поэтому записи складываются в Google Таблицу, а этот скрипт отдаёт их сайту.
- *
- * Как включить (один раз, ~5 минут):
- *   1. Открой https://script.google.com → «Новый проект».
- *   2. Удали код-заглушку и вставь весь этот файл.
- *   3. Нажми «Сохранить», затем запусти функцию setup (Run → setup).
- *      Google попросит разрешение — разреши доступ к таблицам.
- *   4. В журнале выполнения (Execution log) появится ссылка на таблицу.
- *      Все заявки будут в листе «Книги».
- *   5. Разверни: «Развернуть» → «Новое развёртывание» → тип «Веб-приложение»,
- *      «Запуск от имени» — ты, «Доступ» — «Все».
- *      Скопируй URL, который заканчивается на /exec.
- *   6. Вставь этот URL в books.js:
- *          window.LIBRARY_API = 'https://script.google.com/macros/s/.../exec';
- *      Закоммить и запушь. Готово: книги с сайта теперь видны всем.
- *
- * Модерация:
- *   AUTO_APPROVE = true  — книга появляется сразу (по умолчанию).
- *   AUTO_APPROVE = false — новая книга попадает в таблицу с approved = FALSE,
- *   а на сайте появится только после того, как ты поставишь TRUE.
- *   Если включишь модерацию, поменяй значение и разверни новую версию
- *   («Развернуть» → «Управление развёртываниями» → изменить → новая версия).
- *
- * Защита от вандалов (работает всегда, даже при AUTO_APPROVE = true):
- *   BURST_PER_HOUR — сколько книг за час публикуется сразу. Если кто-то
- *   присылает больше, лишние попадают в таблицу с approved = FALSE,
- *   то есть на сайт не выводятся, пока ты их не одобришь.
- *   MAX_PER_DAY — сколько книг в сутки принимается вообще; дальше сервер
- *   отвечает отказом, чтобы не завалили таблицу.
- *   Ссылка проверяется через Drive: если файла не существует (или скрипт
- *   его не видит), книга тоже уходит на проверку, а не публикуется.
- *
- * Строки, добавленные в таблицу вручную, видны, если в approved пусто или TRUE.
- *
- * Доска пожеланий (лист «Пожелания», создаётся сама при первой записи):
- *   WISH_AUTO_APPROVE = true — пожелание видно сразу;
- *   false — попадает в таблицу с approved = FALSE и ждёт твоего TRUE.
- *   WISH_BURST_PER_HOUR — сколько пожеланий за час публикуется сразу;
- *   дальше они уходят в карантин (approved = FALSE), но не теряются.
- *   WISH_MAX_PER_DAY — сколько всего принимается за сутки.
- *   Пожелание со ссылкой, почтой или длинной цепочкой одинаковых символов
- *   сразу уходит в карантин: так реклама не попадает на доску.
- */
 
 var SHEET_NAME = 'Книги';
-var AUTO_APPROVE = true;
+var AUTO_APPROVE = false;
 
 var BURST_PER_HOUR = 6;
 var MAX_PER_DAY = 40;
+
+/* Книги: добавление только после входа + белый список символов и стоп-слова. */
+var BOOK_REQUIRE_AUTH = true;
+var BOOK_FIELD_RE = /^[A-Za-zА-Яа-яЁёІіЇїЄєҐґ0-9 .,:;!?'"()\-–—\/&+№«»]+$/;
+var BOOK_BANNED_RE = /(бля|хуй|хуе|пизд|ебан|еба|сука|мудак|мудил|мразь|тварь|нацист|фашист|казино|casino|крипт|crypto|промокод|ставк[аи]|заработ|порн|porn|viagra|скачать|бесплатн|взлом|хакер|ддос|ddos|sql|инъекц|exploit|http|www\.|t\.me)/i;
+
+function bookTextOk_(value, max) {
+    var raw = String(value == null ? '' : value).trim();
+    if (!raw) return true;
+    if (raw.length > max) return false;
+    if (!BOOK_FIELD_RE.test(raw)) return false;
+    if (BOOK_BANNED_RE.test(raw)) return false;
+    return true;
+}
 
 var MEDIA_FOLDER_NAME = 'PPS Медиа';
 var STICKER_FOLDER_NAME = 'PPS Стикеры';
@@ -79,7 +38,6 @@ var HEADERS = [
     'created'
 ];
 
-/* --- доска пожеланий ------------------------------------------------------ */
 
 var WISH_SHEET_NAME = 'Пожелания';
 var WISH_AUTO_APPROVE = true;
@@ -92,6 +50,15 @@ var WISH_MAX_NAME = 32;
 var WISH_MAX_ITEMS = 400;      /* сколько последних отдаём сайту */
 var WISH_REPLY_MAX = 800;      /* ответ администратора на пожелание */
 var WISH_MAX_VOTERS = 300;     /* сколько голосов помним в одной строке */
+
+var WISH_PROXY_TAG = '40092c2d20ac2449d74d1084525d802e';
+var WISH_IP_MAX = 3;                            /* сообщений с одного IP за окно */
+var WISH_IP_WINDOW_MS = 24 * 60 * 60 * 1000;    /* окно — сутки */
+var WISH_IP_BLOCK_MS = 5 * 24 * 60 * 60 * 1000; /* блокировка — 5 дней */
+var WISH_LOG_SHEET = 'Журнал пожеланий';
+var WISH_BLOCK_SHEET = 'Блокировки IP';
+var WISH_LOG_HEADERS = ['time', 'ip', 'country', 'city', 'asn', 'user_agent', 'name', 'kind', 'text', 'wish_id', 'status'];
+var WISH_BLOCK_HEADERS = ['ip', 'blocked_until', 'created', 'reason'];
 
 var WISH_HEADERS = [
     'id',
@@ -110,7 +77,6 @@ var WISH_HEADERS = [
 var WISH_KINDS = ['idea', 'note', 'thanks', 'question'];
 
 
-/* ------------------------------------------------------------------ установка */
 
 /**
  * Создаёт таблицу и листы «Книги» и «Пожелания». Запусти один раз вручную.
@@ -168,10 +134,8 @@ function setup() {
         sheet.setColumnWidth(10, 160);
     }
 
-    /* Лист доски пожеланий заводим заодно: он нужен и сайту, и тебе. */
     wishPrepare_(ss);
 
-    /* Листы авторизации: «Пользователи» и «Сессии». */
     authPrepare_(ss, AUTH_USERS_SHEET, AUTH_USERS_HEADERS, [180, 150, 150, 260, 340, 90, 70, 150, 150]);
     authPrepare_(ss, AUTH_SESS_SHEET, AUTH_SESS_HEADERS, [300, 180, 150, 90, 150, 150]);
 
@@ -188,7 +152,6 @@ function setup() {
 }
 
 
-/* ------------------------------------------------------------------ API */
 
 function doGet(e) {
     try {
@@ -203,8 +166,6 @@ function doGet(e) {
             }, e);
         }
 
-        /* Статистика посещений: открывается в браузере как
-           .../exec?action=stats */
         if (action === 'stats') {
             return respond_({ ok: true, stats: statsRead_() }, e);
         }
@@ -281,6 +242,20 @@ function doPost(e) {
             return respond_({ ok: false, error: 'bad_title' }, e);
         }
 
+        /* Только нормальные символы и без спам-слов/ссылок в полях книги. */
+        if (!bookTextOk_(data.title, 160)
+            || !bookTextOk_(data.subtitle, 120)
+            || !bookTextOk_(data.author, 160)
+            || !bookTextOk_(data.subject, 80)
+            || !bookTextOk_(data.course, 60)) {
+            return respond_({ ok: false, error: 'bad_book_text' }, e);
+        }
+
+        /* Добавлять книги могут только вошедшие пользователи. */
+        if (BOOK_REQUIRE_AUTH && !authSession_(data.token)) {
+            return respond_({ ok: false, error: 'no_session' }, e);
+        }
+
         var sheet = openSheet_();
         var existing = findBook_(sheet, driveId);
         if (existing) {
@@ -297,11 +272,6 @@ function doPost(e) {
             return respond_({ ok: false, error: 'too_many' }, e);
         }
 
-        /*
-         * Публикуем сразу, только если это не похоже на флуд и ссылка ведёт
-         * на существующий файл Диска. Остальное сохраняем «на проверку»,
-         * чтобы мусор не попал на сайт.
-         */
         var instant = AUTO_APPROVE
             && recent.hour < BURST_PER_HOUR
             && fileExists_(driveId);
@@ -346,7 +316,6 @@ function doPost(e) {
 }
 
 
-/* ------------------------------------------------------------------ чтение таблицы */
 
 function openSheet_() {
     var id = PropertiesService.getScriptProperties().getProperty('SHEET_ID');
@@ -408,10 +377,6 @@ function countRecent_(sheet) {
     return result;
 }
 
-/*
- * Существует ли файл с таким id и видит ли его скрипт.
- * Случайный набор букв так не пройдёт — книга уйдёт на проверку.
- */
 function fileExists_(driveId) {
     try {
         DriveApp.getFileById(driveId);
@@ -468,7 +433,6 @@ function isApproved_(value) {
 }
 
 
-/* ------------------------------------------------------------------ мелочи */
 
 function parseBody_(e) {
     if (!e) return {};
@@ -551,14 +515,6 @@ function respond_(payload, e) {
 }
 
 
-/* ==================================================================
- * ДОСКА ПОЖЕЛАНИЙ
- *
- * Отдельный лист «Пожелания» в той же таблице и тот же адрес /exec.
- * Сайт читает GET ?action=wishes. Пишет POST с полем board: 'wishes':
- *     { board:'wishes', action:'add',  text, name, kind, website }
- *     { board:'wishes', action:'like', id, voter }
- * ================================================================== */
 
 function wishDispatch_(data) {
     /* Ловушка: скрытое поле, которое заполняют только боты. */
@@ -575,11 +531,12 @@ function wishDispatch_(data) {
 
 
 function wishAdd_(data) {
-    /*
-     * Писать можно только под своим ником: сервер подставляет имя из
-     * сессии, присланное с клиента игнорирует — иначе легко писать
-     * от чужого имени.
-     */
+    /* Без метаданных от нашего воркера пожелания не принимаем. */
+    var meta = wishClientMeta_(data);
+    if (meta.tag !== WISH_PROXY_TAG || !meta.ip) {
+        return { ok: false, error: 'proxy_required' };
+    }
+
     var session = null;
 
     if (WISH_REQUIRE_AUTH) {
@@ -588,36 +545,53 @@ function wishAdd_(data) {
     }
 
     var text = limit_(data.text, WISH_MAX_LEN);
-    if (text.length < 3) return { ok: false, error: 'bad_text' };
-
     var kind = String(data.kind || 'idea');
     if (WISH_KINDS.indexOf(kind) === -1) kind = 'idea';
-
     var name = session ? session.nick : limit_(data.name, WISH_MAX_NAME);
+
+    if (text.length < 3) {
+        wishLog_(meta, name, kind, text, '', 'bad_text');
+        return { ok: false, error: 'bad_text' };
+    }
+
+    var blockedUntil = wishIpBlocked_(meta.ip);
+    if (blockedUntil) {
+        wishLog_(meta, name, kind, text, '', 'blocked');
+        return {
+            ok: false,
+            error: 'ip_blocked',
+            blocked_until: Utilities.formatDate(new Date(blockedUntil), timezone_(), 'yyyy-MM-dd')
+        };
+    }
+
+    if (wishIpRecentCount_(meta.ip) >= WISH_IP_MAX) {
+        var until = wishBlockIp_(meta.ip, 'autospam: > ' + WISH_IP_MAX + ' messages / 24h');
+        wishLog_(meta, name, kind, text, '', 'blocked_trigger');
+        return {
+            ok: false,
+            error: 'ip_blocked',
+            blocked_until: Utilities.formatDate(new Date(until), timezone_(), 'yyyy-MM-dd')
+        };
+    }
+
     var sheet = wishSheet_();
     var values = sheet.getDataRange().getValues();
     var index = headerIndex_(values[0] || []);
 
-    /* Одинаковые пожелания не плодим: второй раз просто отвечаем «уже есть». */
     var normalized = wishNormalize_(text);
     for (var row = 1; row < values.length; row++) {
         if (wishNormalize_(values[row][index.text]) === normalized) {
+            wishLog_(meta, name, kind, text, clean_(values[row][index.id]), 'duplicate');
             return { ok: true, duplicate: true, moderated: !WISH_AUTO_APPROVE };
         }
     }
 
     var recent = countRecent_(sheet);
-    if (recent.day >= WISH_MAX_PER_DAY) return { ok: false, error: 'too_many' };
+    if (recent.day >= WISH_MAX_PER_DAY) {
+        wishLog_(meta, name, kind, text, '', 'too_many');
+        return { ok: false, error: 'too_many' };
+    }
 
-    /*
-     * Сразу публикуем только спокойный поток без ссылок. Всё подозрительное
-     * остаётся в таблице с approved = FALSE — на доску оно не попадёт,
-     * пока ты не поставишь TRUE.
-     *
-     * В счёт «сколько уже опубликовано за час» идут только видимые записи:
-     * иначе один спамер своим мусором вытеснял бы в карантин чужие
-     * нормальные пожелания.
-     */
     var pinned = wishCountPublished_(sheet);
     var instant = WISH_AUTO_APPROVE
         && pinned.hour < WISH_BURST_PER_HOUR
@@ -637,6 +611,7 @@ function wishAdd_(data) {
         instant,
         new Date()
     ]);
+    wishLog_(meta, name, kind, text, id, instant ? 'ok' : 'pending');
 
     if (!instant) return { ok: true, pending: true, moderated: true };
 
@@ -723,10 +698,6 @@ function wishRead_() {
         });
     }
 
-    /*
-     * Свежие сверху. Время в таблице может совпасть до секунды, поэтому
-     * при равенстве смотрим на номер строки — она всегда растёт.
-     */
     items.sort(function (a, b) {
         var at = Object.prototype.toString.call(a._created) === '[object Date]' ? a._created.getTime() : 0;
         var bt = Object.prototype.toString.call(b._created) === '[object Date]' ? b._created.getTime() : 0;
@@ -744,7 +715,6 @@ function wishRead_() {
 }
 
 
-/* ------------------------------------------------------------------ лист пожеланий */
 
 function wishSheet_() {
     var id = PropertiesService.getScriptProperties().getProperty('SHEET_ID');
@@ -758,8 +728,6 @@ function wishSheet_() {
     return sheet;
 }
 
-/* Колонка «reply» появилась позже остальных: дописываем её в старые листы
- * один раз, не трогая данные. */
 function wishEnsureReply_(sheet) {
     var last = sheet.getLastColumn();
     var head = last ? sheet.getRange(1, 1, 1, last).getValues()[0] : [];
@@ -796,12 +764,112 @@ function wishPrepare_(ss) {
 }
 
 
-/* ------------------------------------------------------------------ защита */
 
-/*
- * Сколько пожеланий реально видно на доске за последний час.
- * Отдельно от countRecent_: тот считает все строки, включая карантин.
- */
+function wishClientMeta_(data) {
+    return {
+        ip: String(data && data.client_ip != null ? data.client_ip : '').replace(/[^0-9a-fA-F:.]/g, '').slice(0, 64),
+        ua: limit_(data && data.client_ua != null ? data.client_ua : '', 400),
+        country: limit_(data && data.client_country != null ? data.client_country : '', 8),
+        city: limit_(data && data.client_city != null ? data.client_city : '', 80),
+        asn: limit_(data && data.client_asn != null ? data.client_asn : '', 32),
+        tag: String(data && data.proxy_tag != null ? data.proxy_tag : '')
+    };
+}
+
+function wishAuxSheet_(name, headers) {
+    var id = PropertiesService.getScriptProperties().getProperty('SHEET_ID');
+    if (!id) throw new Error('Сначала запусти setup()');
+
+    var ss = SpreadsheetApp.openById(id);
+    var sheet = ss.getSheetByName(name);
+
+    if (!sheet || sheet.getLastRow() === 0) {
+        if (!sheet) sheet = ss.insertSheet(name);
+        sheet.appendRow(headers);
+        sheet.getRange(1, 1, 1, headers.length)
+            .setFontWeight('bold')
+            .setBackground('#1a1208')
+            .setFontColor('#e3bd8c');
+        sheet.setFrozenRows(1);
+    }
+
+    return sheet;
+}
+
+function wishLog_(meta, name, kind, text, wishId, status) {
+    try {
+        var sheet = wishAuxSheet_(WISH_LOG_SHEET, WISH_LOG_HEADERS);
+        sheet.appendRow([
+            new Date(),
+            wishSafe_(meta.ip, 64),
+            wishSafe_(meta.country, 8),
+            wishSafe_(meta.city, 80),
+            wishSafe_(meta.asn, 32),
+            wishSafe_(meta.ua, 400),
+            wishSafe_(name, WISH_MAX_NAME),
+            kind,
+            wishSafe_(text, WISH_MAX_LEN),
+            wishSafe_(wishId || '', 40),
+            status
+        ]);
+    } catch (e) { /* журнал не должен ломать отправку */ }
+}
+
+function wishIpBlocked_(ip) {
+    if (!ip) return 0;
+    var sheet = wishAuxSheet_(WISH_BLOCK_SHEET, WISH_BLOCK_HEADERS);
+    var values = sheet.getDataRange().getValues();
+    if (values.length < 2) return 0;
+
+    var now = new Date().getTime();
+    var until = 0;
+    for (var row = 1; row < values.length; row++) {
+        if (String(values[row][0]).trim() !== ip) continue;
+        var value = values[row][1];
+        var ms = Object.prototype.toString.call(value) === '[object Date]' ? value.getTime() : Number(value);
+        if (ms && ms > until) until = ms;
+    }
+
+    return until > now ? until : 0;
+}
+
+function wishBlockIp_(ip, reason) {
+    var sheet = wishAuxSheet_(WISH_BLOCK_SHEET, WISH_BLOCK_HEADERS);
+    var values = sheet.getDataRange().getValues();
+    var until = new Date(new Date().getTime() + WISH_IP_BLOCK_MS);
+    var now = new Date();
+
+    for (var row = 1; row < values.length; row++) {
+        if (String(values[row][0]).trim() === ip) {
+            sheet.getRange(row + 1, 2, 1, 3).setValues([[until, now, wishSafe_(reason, 120)]]);
+            return until.getTime();
+        }
+    }
+
+    sheet.appendRow([wishSafe_(ip, 64), until, now, wishSafe_(reason, 120)]);
+    return until.getTime();
+}
+
+function wishIpRecentCount_(ip) {
+    if (!ip) return 0;
+    var sheet = wishAuxSheet_(WISH_LOG_SHEET, WISH_LOG_HEADERS);
+    var values = sheet.getDataRange().getValues();
+    if (values.length < 2) return 0;
+
+    var cutoff = new Date().getTime() - WISH_IP_WINDOW_MS;
+    var count = 0;
+    for (var row = 1; row < values.length; row++) {
+        if (String(values[row][1]).trim() !== ip) continue;
+        var status = String(values[row][10] || '');
+        if (status !== 'ok' && status !== 'pending') continue;
+        var value = values[row][0];
+        var ms = Object.prototype.toString.call(value) === '[object Date]' ? value.getTime() : Number(value);
+        if (ms && ms >= cutoff) count += 1;
+    }
+    return count;
+}
+
+
 function wishCountPublished_(sheet) {
     var values = sheet.getDataRange().getValues();
     var result = { hour: 0 };
@@ -824,12 +892,6 @@ function wishCountPublished_(sheet) {
     return result;
 }
 
-/*
- * Что сразу отправляем в карантин:
- *   • ссылки и почту — обычный канал рекламы;
- *   • длинные цепочки одинаковых символов — «аааааааааа» и спам-заборы;
- *   • текст, где больше половины символов — заглавные или знаки.
- */
 function wishRisky_(text) {
     if (/(https?:\/\/|www\.)/i.test(text)) return true;
     if (/[\w.+-]+@[\w-]+\.[a-z]{2,}/i.test(text)) return true;
@@ -865,32 +927,11 @@ function wishSafe_(value, max) {
 }
 
 
-/* ==================================================================
- * АВТОРИЗАЦИЯ — ник и пароль
- *
- * Свой вход вместо Google: сайт работает как есть, без сторонних
- * провайдеров и без чужих консолей.
- *
- * Что хранится: только хеш SHA-256 от «соль:пароль». Сам пароль в
- * таблицу не попадает нигде. Сессия — случайный токен в листе
- * «Сессии», живёт 30 дней, на сервере проверяется каждый запрос.
- *
- * Роли: пока одна — обычный пользователь (колонка role). Админом
- * можно сделать вручную, поставив admin в листе «Пользователи».
- *
- * Листы создаются сами при первой регистрации, ничего запускать
- * отдельно не нужно. Всё живёт в той же таблице и на том же /exec.
- *
- * Что закрыто входом (флаг WISH_REQUIRE_AUTH):
- *   • отправка пожеланий;
- *   • ответы в ветках (следующая ступень).
- * Читать можно без входа, лайки остались прежними — по устройству.
- * ================================================================== */
 
 var AUTH_USERS_SHEET = 'Пользователи';
 var AUTH_SESS_SHEET = 'Сессии';
 
-var AUTH_TTL_MS = 30 * 24 * 60 * 60 * 1000;   /* жизнь сессии */
+var AUTH_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 var AUTH_MAX_TRY = 8;                          /* неверных паролей до блокировки ника */
 var AUTH_LOCK_MS = 10 * 60 * 1000;             /* и сама блокировка */
 var AUTH_REG_MAX = 12;                         /* регистраций за окно */
@@ -914,11 +955,6 @@ function authDispatch_(data) {
         return { ok: true, user: { nick: session.nick, role: session.role } };
     }
 
-    /*
-     * Мост в Supabase: существующая сессия НКСЭ -> JWT для Supabase.
-     * Секрет HS256 лежит только в Script Properties:
-     *   SUPABASE_JWT_SECRET
-     */
     if (op === 'supabase') {
         var sbSession = authSession_(data.token);
         if (!sbSession) return { ok: false, error: 'no_session' };
@@ -951,7 +987,6 @@ function authDispatch_(data) {
 }
 
 
-/* ------------------------------------------------------------------ листы */
 
 function authOpen_(name) {
     var id = PropertiesService.getScriptProperties().getProperty('SHEET_ID');
@@ -988,7 +1023,6 @@ function authPrepare_(ss, name, headers, widths) {
 }
 
 
-/* ------------------------------------------------------------------ хеши */
 
 function authHex_(bytes) {
     var out = '';
@@ -1015,7 +1049,6 @@ function authRandom_(length) {
 }
 
 
-/* ------------------------------------------------------------------ пользователи */
 
 function authFindUser_(sheet, nickkey) {
     var values = sheet.getDataRange().getValues();
@@ -1076,10 +1109,6 @@ function authLogin_(nick, pass) {
     var sheet = authOpen_(AUTH_USERS_SHEET);
     var user = authFindUser_(sheet, nick.toLowerCase());
 
-    /*
-     * Не существующий ник отвечает так же, как неверный пароль:
-     * иначе по ответу можно перебирать, кто вообще зарегистрирован.
-     */
     if (!user) return { ok: false, error: 'wrong_pass' };
 
     var now = new Date().getTime();
@@ -1118,7 +1147,6 @@ function authLogin_(nick, pass) {
 }
 
 
-/* ------------------------------------------------------------------ медиа */
 
 function mediaDispatch_(data) {
     var session = authSession_(data.token);
@@ -1367,7 +1395,6 @@ function messageDelete_(data, session) {
 }
 
 
-/* ------------------------------------------------------------------ push */
 
 function pushDispatch_(data) {
     var session = authSession_(data.token);
@@ -1552,12 +1579,7 @@ function pushFcmV1_(serviceJson, token, data) {
 }
 
 
-/* ------------------------------------------------------------------ сессии */
 
-/*
- * Supabase JWT (HS256). Секрет хранится в Script Properties и никогда
- * не попадает в клиент или репозиторий.
- */
 function supabaseJwt_(user) {
     var secret = PropertiesService.getScriptProperties().getProperty('SUPABASE_JWT_SECRET');
     if (!secret) throw new Error('SUPABASE_JWT_SECRET is not set');
@@ -1641,7 +1663,6 @@ function authLogout_(token) {
     }
 }
 
-/* Убираем истёкшие сессии, чтобы лист не рос бесконечно. */
 function authCleanSessions_(sheet) {
     var values = sheet.getDataRange().getValues();
     if (values.length < 2) return;
@@ -1659,7 +1680,6 @@ function authCleanSessions_(sheet) {
 }
 
 
-/* ------------------------------------------------------------------ лимиты */
 
 /* Общий счётчик: регистраций в окне. Не даёт завалить таблицу аккаунтами. */
 function authRateAdd_(prop, max, windowMs) {
@@ -1674,9 +1694,6 @@ function authRateAdd_(prop, max, windowMs) {
     var now = new Date().getTime();
     state.n = Math.max(0, Number(state.n) || 0);
 
-    /* Если в свойствах застряла дата из будущего (старый баг, ручная
-       правка или переезд часов), не держим регистрацию заблокированной
-       неделями — срезаем до нормального окна. */
     if (!isFinite(state.until) || state.until > now + windowMs) {
         state.until = now + windowMs;
     }
@@ -1698,34 +1715,12 @@ function authRateAdd_(prop, max, windowMs) {
 }
 
 
-/* ==================================================================
- * АДМИНКА
- *
- * Страница /mypars/wishes/admin.html умеет удалять пожелания и книги
- * и прятать/показывать их. Пароль хранится ТОЛЬКО в свойствах скрипта
- * (Script Properties) — ни в репозитории, ни на странице его нет.
- *
- * Как включить (один раз):
- *   1. Запусти setAdminKey('свой-пароль')  —  или setup(), он сам
- *      сгенерирует случайный и напишет его в журнал выполнения.
- *   2. Разверни новую версию: Развернуть → Управление развёртываниями →
- *      карандаш → Версия: новая.
- *   3. Открой /mypars/wishes/admin.html и введи пароль.
- *
- * Оговорка: у Apps Script нет доступа к IP клиента, поэтому счётчик
- * неверных попыток общий. После ADMIN_MAX_TRY ошибок админка закрывается
- * для всех на ADMIN_LOCK_MS — перебор просто не успеет.
- * ================================================================== */
 
 var ADMIN_PROP = 'ADMIN_KEY';
 var ADMIN_FAIL_PROP = 'ADMIN_FAIL';
 var ADMIN_MAX_TRY = 8;
 var ADMIN_LOCK_MS = 10 * 60 * 1000;
 
-/**
- * Задаёт админский пароль. Запусти один раз, подставив свой пароль:
- *   setAdminKey('мой-надёжный-пароль')
- */
 function setAdminKey(key) {
     var value = String(key == null ? '' : key).trim();
     if (value.length < 6) {
@@ -1762,7 +1757,6 @@ function adminSaveFail_(state) {
 function adminCheck_(key) {
     var stored = adminStoredKey_();
 
-    /* Пароль не задан - админка закрыта всегда, а не «на всякий случай». */
     if (!stored) return { ok: false, error: 'no_key' };
 
     var fail = adminFailState_();
@@ -1807,13 +1801,10 @@ function adminDispatch_(data) {
         return { ok: true, items: target === 'books' ? adminListBooks_() : adminListWishes_() };
     }
 
-    /* Правка полей (книги и пожелания). Отдельно от set/delete: там id и
-     * один флаг, здесь произвольный набор полей из белого списка. */
     if (op === 'update') {
         return adminUpdate_(target, limit_(data.id, 60), data.fields);
     }
 
-    /* Сначала операция, потом id: иначе опечатка в op выглядит как «пустой id». */
     if (op !== 'delete' && op !== 'set') {
         return { ok: false, error: 'unknown_op' };
     }
@@ -1836,6 +1827,24 @@ function adminListWishes_() {
     var values = sheet.getDataRange().getValues();
     if (values.length < 2) return [];
 
+    /* IP/UA из append-only журнала (последняя запись по id пожелания). */
+    var ipMap = {};
+    try {
+        var logSheet = wishAuxSheet_(WISH_LOG_SHEET, WISH_LOG_HEADERS);
+        var logValues = logSheet.getDataRange().getValues();
+        for (var lr = 1; lr < logValues.length; lr++) {
+            var lid = clean_(logValues[lr][9]);
+            if (!lid) continue;
+            ipMap[lid] = {
+                ip: clean_(logValues[lr][1]),
+                country: clean_(logValues[lr][2]),
+                city: clean_(logValues[lr][3]),
+                asn: clean_(logValues[lr][4]),
+                ua: clean_(logValues[lr][5])
+            };
+        }
+    } catch (e) { /* журнала ещё нет — старые пожелания без IP */ }
+
     var index = headerIndex_(values[0]);
     var items = [];
 
@@ -1843,17 +1852,24 @@ function adminListWishes_() {
         var line = values[row];
         var text = clean_(line[index.text]);
         if (!text && !clean_(line[index.id])) continue;
+        var wishId = clean_(line[index.id]);
+        var meta = ipMap[wishId] || {};
 
         items.push({
             row: row + 1,
-            id: clean_(line[index.id]),
+            id: wishId,
             text: text.slice(0, WISH_MAX_LEN),
             name: clean_(line[index.name]),
             kind: clean_(line[index.kind]),
             likes: Math.max(0, Number(line[index.likes]) || 0),
             reply: index.reply != null ? clean_(line[index.reply]).slice(0, WISH_REPLY_MAX) : '',
             approved: isApproved_(line[index.approved]),
-            added: dateText_(line[index.added])
+            added: dateText_(line[index.added]),
+            ip: meta.ip || '',
+            country: meta.country || '',
+            city: meta.city || '',
+            asn: meta.asn || '',
+            ua: meta.ua || ''
         });
     }
 
@@ -1929,8 +1945,6 @@ function adminSet_(target, id, value) {
     return { ok: true, id: id, approved: approved };
 }
 
-/* Поля, которые админка может менять. Всё остальное (id, лайки, даты)
- * не трогаем: это служебные колонки. */
 var ADMIN_BOOK_FIELDS = {
     title: 160,
     subtitle: 160,
@@ -1965,7 +1979,6 @@ function adminUpdate_(target, id, fields) {
 
         var value = wishSafe_(fields[name], spec[name]);
 
-        /* kind — закрытый список: иначе на сайте появится незнакомая метка. */
         if (name === 'kind' && WISH_KINDS.indexOf(value) === -1) return;
 
         /* Пустой текст пожелания не сохраняем: строка станет невидимой. */
@@ -1980,16 +1993,6 @@ function adminUpdate_(target, id, fields) {
     return { ok: true, id: id, updated: updated };
 }
 
-/* ==================================================================
- *  СТАТИСТИКА ПОСЕЩЕНИЙ
- *
- *  Одна строка на визит: время, дата, домен, анонимный id устройства,
- *  путь. Ники, IP и прочее не пишем — только счётчики.
- *
- *  Посмотреть цифры:
- *    .../exec?action=stats
- *  или глазами: лист ANALYTICS в той же таблице.
- * ================================================================== */
 
 var STATS_SHEET = 'ANALYTICS';
 var STATS_HEADERS = ['ts', 'date', 'host', 'vid', 'page'];
@@ -2006,8 +2009,6 @@ function statsHit_(data) {
     var now = new Date();
     var sheet = statsSheet_();
 
-    /* Апостроф заставляет Таблицы хранить дату текстом: иначе ячейка
-     * превращается в Date, и статистика группируется по дню недели. */
     sheet.appendRow([
         now,
         "'" + Utilities.formatDate(now, timezone_(), 'yyyy-MM-dd'),
